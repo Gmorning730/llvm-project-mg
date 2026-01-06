@@ -701,12 +701,14 @@ Error RewriteInstance::run() {
              << "\n";
   BC->outs() << "BOLT-INFO: BOLT version: " << BoltRevision << "\n";
 
-  if (Error E = discoverStorage())
+  if (Error E = discoverStorage()) //发现存储空间和布局，目的是建立整个二进制文件的内存布局图
     return E;
-  if (Error E = readSpecialSections())
+  if (Error E = readSpecialSections()) //读取关键元数据，目的是加载对重写和优化至关重要的辅助数据
     return E;
-  adjustCommandLineOptions();
-  discoverFileObjects();
+  
+  adjustCommandLineOptions(); //配置检验与调整
+
+  discoverFileObjects();   //读取 ELF 文件段。
 
   if (opts::Instrument && !BC->IsStaticExecutable)
     if (Error E = discoverRtFiniAddress())
@@ -718,11 +720,11 @@ Error RewriteInstance::run() {
 
   readDebugInfo();
 
-  disassembleFunctions();
+  disassembleFunctions();  //把二进制机器码反汇编成 BOLT 的中间表示
 
   processMetadataPreCFG();
 
-  buildFunctionsCFG();
+  buildFunctionsCFG(); //构建控制流图信息
 
   processProfileData();
 

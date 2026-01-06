@@ -43,10 +43,15 @@
 #include "llvm/Transforms/Utils/CodeLayout.h"
 #include "llvm/Support/CommandLine.h"
 #include "llvm/Support/Debug.h"
-
+#include <map>
 #include <cmath>
 #include <set>
-
+#include <queue>
+#include <unordered_set>
+#include <iostream>
+#include <vector>
+#include <algorithm>
+#include <stack>
 using namespace llvm;
 using namespace llvm::codelayout;
 
@@ -66,6 +71,75 @@ cl::opt<bool> ApplyExtTspWithoutProfile(
 
 // Algorithm-specific params for Ext-TSP. The values are tuned for the best
 // performance of large-scale front-end bound binaries.
+
+cl::opt<bool> CdsortApplyCallRelationShip(
+  "cdsort-apply-call-relation-ship", cl::Hidden, cl::init(false),
+  cl::desc("Enable machine block placement based on the ext-tsp model, "
+           "optimizing I-cache utilization."));
+
+cl::opt<bool> CdsortApplyCallHotspot(
+            "cdsort-apply-call-hotspot", cl::Hidden, cl::init(false),
+            cl::desc("Enable machine block placement based on the ext-tsp model, "
+                     "optimizing I-cache utilization."));
+
+cl::opt<bool> CdsortApplyCallLevel(
+            "cdsort-apply-call-level", cl::Hidden, cl::init(false),
+            cl::desc("Enable machine block placement based on the ext-tsp model, "
+                     "optimizing I-cache utilization."));
+
+cl::opt<double> CdsortCallThreshold(
+                      "cdsort-call-threshold", cl::ReallyHidden, cl::init(0.95),
+                      cl::desc("The weight of conditional forward jumps for ExtTSP value"));
+
+cl::opt<bool> CdsortApplyCallerDFS(
+            "cdsort-apply-call-dfs", cl::Hidden, cl::init(false),
+            cl::desc("Enable machine block placement based on the ext-tsp model, "
+                      "optimizing I-cache utilization."));       
+cl::opt<bool> CdsortApplyCallerDFSOtherJob(
+  "cdsort-apply-call-dfs-other-job", cl::Hidden, cl::init(false),
+  cl::desc("Enable machine block placement based on the ext-tsp model, "
+            "optimizing I-cache utilization."));  
+cl::opt<bool> CdsortApplyCallerDFSChainSelect(
+  "cdsort-apply-call-dfs-chain-select", cl::Hidden, cl::init(false),
+  cl::desc("Enable machine block placement based on the ext-tsp model, "
+            "optimizing I-cache utilization."));
+
+cl::opt<bool> CdsortApplyCallRelationShipExec(
+  "cdsort-apply-call-relation-ship-exec", cl::Hidden, cl::init(false),
+  cl::desc("Enable machine block placement based on the ext-tsp model, "
+           "optimizing I-cache utilization."));
+
+
+cl::opt<bool> ExttspApplyCallRelationShip(
+  "exttsp-apply-call-relation-ship", cl::Hidden, cl::init(false),
+  cl::desc("Enable machine block placement based on the ext-tsp model, "
+           "optimizing I-cache utilization."));
+
+cl::opt<double> ExttspCallThreshold(
+            "exttsp-call-threshold", cl::ReallyHidden, cl::init(0.95),
+            cl::desc("The weight of conditional forward jumps for ExtTSP value"));
+
+cl::opt<bool> ExttspApplyCallerDFS(
+            "exttsp-apply-call-dfs", cl::Hidden, cl::init(false),
+            cl::desc("Enable machine block placement based on the ext-tsp model, "
+                     "optimizing I-cache utilization."));
+                          
+cl::opt<bool> ExttspApplyCallerDFSHotspot(
+                      "exttsp-apply-call-dfs-hotspot", cl::Hidden, cl::init(false),
+                      cl::desc("Enable machine block placement based on the ext-tsp model, "
+                               "optimizing I-cache utilization."));
+                     
+cl::opt<bool> ExttspApplyCallRelationShipExec(
+  "exttsp-apply-call-relation-ship-exec", cl::Hidden, cl::init(false),
+  cl::desc("Enable machine block placement based on the ext-tsp model, "
+           "optimizing I-cache utilization."));
+
+cl::opt<bool> ExttspApplyCallLevel(
+  "exttsp-apply-call-level", cl::Hidden, cl::init(false),
+  cl::desc("Enable machine block placement based on the ext-tsp model, "
+           "optimizing I-cache utilization."));
+
+           
 static cl::opt<double> ForwardWeightCond(
     "ext-tsp-forward-weight-cond", cl::ReallyHidden, cl::init(0.1),
     cl::desc("The weight of conditional forward jumps for ExtTSP value"));
@@ -114,6 +188,10 @@ static cl::opt<unsigned> ChainSplitThreshold(
 static cl::opt<double> MaxMergeDensityRatio(
     "ext-tsp-max-merge-density-ratio", cl::ReallyHidden, cl::init(100),
     cl::desc("The maximum ratio between densities of two chains for merging"));
+
+static cl::opt<double> ExtTSPCallRelationWeight(
+    "ext-tsp-call-weight", cl::ReallyHidden, cl::init(1.0),
+    cl::desc("Weight for call relationship in ExtTSP scoring"));
 
 // Algorithm-specific options for CDSort.
 static cl::opt<unsigned> CacheEntries("cdsort-cache-entries", cl::ReallyHidden,
@@ -387,7 +465,7 @@ struct ChainEdge {
   void appendJump(JumpT *Jump) { Jumps.push_back(Jump); }
 
   void moveJumps(ChainEdge *Other) {
-    llvm::append_range(Jumps, Other->Jumps);
+    Jumps.insert(Jumps.end(), Other->Jumps.begin(), Other->Jumps.end());
     Other->Jumps.clear();
     Other->Jumps.shrink_to_fit();
   }
@@ -588,10 +666,20 @@ MergedNodesT mergeNodes(const std::vector<NodeT *> &X,
 /// The implementation of the ExtTSP algorithm.
 class ExtTSPImpl {
 public:
+  // ExtTSPImpl(ArrayRef<uint64_t> NodeSizes, ArrayRef<uint64_t> NodeCounts,
+  //            ArrayRef<EdgeCount> EdgeCounts)
+  //     : NumNodes(NodeSizes.size()) {
+  //   initialize(NodeSizes, NodeCounts, EdgeCounts);
+  // }
+
+  // 修改ExtTSPImpl构造函数，读取命令行参数
   ExtTSPImpl(ArrayRef<uint64_t> NodeSizes, ArrayRef<uint64_t> NodeCounts,
-             ArrayRef<EdgeCount> EdgeCounts)
-      : NumNodes(NodeSizes.size()) {
+            ArrayRef<EdgeCount> EdgeCounts)
+      : NumNodes(NodeSizes.size()),
+        CallRelationWeight(ExtTSPCallRelationWeight) {  // 新增
     initialize(NodeSizes, NodeCounts, EdgeCounts);
+    initializeCallRelationships();
+    printCallRelationships(); 
   }
 
   /// Run the algorithm and return an optimized ordering of nodes.
@@ -606,10 +694,123 @@ public:
     mergeColdChains();
 
     // Collect nodes from all chains
-    return concatChains();
+    if (ExttspApplyCallRelationShip)
+    {
+      //std::cout << "Use concatChainsExtTspCallerShip()" << std::endl;
+      return concatChainsExtTspCallerShip();
+    } else if (ExttspApplyCallRelationShipExec)
+    {
+      return concatChainsExtTspCallerShipExec();
+    } else if(ExttspApplyCallerDFSHotspot) { 
+    return concatChainsExttspApplyCallerDFSHotspot();
+    } else if (ExttspApplyCallerDFS)
+    {
+      return concatChainsExttspApplyCallerDFS();
+    } else if (ExttspApplyCallLevel)
+    {
+      //std::cout << "Use concatChainsExtTspCallerLevel()" << std::endl;
+      return concatChainsExtTspCallerLevel(); 
+    }else
+    {
+      //std::cout << "Use concatChains()" << std::endl;
+      return concatChains();
+    }
+    //return concatChains();
   }
 
 private:
+  // 新增：存储调用关系信息
+  DenseMap<const ChainT *, DenseMap<const ChainT *, uint64_t>> CallRelationships;
+  // 新增：调用关系权重参数
+  double CallRelationWeight = 1.0; // 调用关系的额外权重因子
+  // 新增：初始化调用关系
+  void initializeCallRelationships() {
+    for (const ChainEdge &Edge : AllEdges) {
+      ChainT *CallerChain = Edge.srcChain();
+      ChainT *CalleeChain = Edge.dstChain();
+      if (CallerChain != CalleeChain) {
+        // 计算总调用次数
+        uint64_t TotalCalls = 0;
+        for (JumpT *Jump : Edge.jumps()) {
+          TotalCalls += Jump->ExecutionCount;
+        }
+        CallRelationships[CallerChain][CalleeChain] += TotalCalls;
+      }
+    }
+  }
+
+  //验证调用关系
+  void printCallRelationships() const {
+  LLVM_DEBUG({
+    dbgs() << "Call Relationships:\n";
+    uint64_t TotalCalls = 0;
+    uint64_t UniquePairs = 0;
+    
+    for (const auto &[Caller, CalleeMap] : CallRelationships) {
+      for (const auto &[Callee, Count] : CalleeMap) {
+        dbgs() << "  Chain " << Caller->Id << " -> Chain " << Callee->Id
+               << ": " << Count << " calls\n";
+        TotalCalls += Count;
+        UniquePairs++;
+      }
+    }
+    
+    dbgs() << "Total call pairs: " << UniquePairs << "\n";
+    dbgs() << "Total call count: " << TotalCalls << "\n";
+  });
+}
+
+// 修改：增强的链合并分数计算函数
+  double enhancedExtTSPScore(const MergedNodesT &Nodes,
+                             const MergedJumpsT &Jumps,
+                             ChainT *MergedChain1 = nullptr,
+                             ChainT *MergedChain2 = nullptr) const {
+    // 原有的Ext-TSP分数计算
+    uint64_t CurAddr = 0;
+    Nodes.forEach([&](const NodeT *Node) {
+      Node->EstimatedAddr = CurAddr;
+      CurAddr += Node->Size;
+    });
+
+    double Score = 0;
+    Jumps.forEach([&](const JumpT *Jump) {
+      const NodeT *SrcBlock = Jump->Source;
+      const NodeT *DstBlock = Jump->Target;
+      Score += ::extTSPScore(SrcBlock->EstimatedAddr, SrcBlock->Size,
+                             DstBlock->EstimatedAddr, Jump->ExecutionCount,
+                             Jump->IsConditional);
+    });
+
+    // 新增：如果两个链被合并，检查它们之间的调用关系
+    if (MergedChain1 && MergedChain2) {
+      // 检查MergedChain1 -> MergedChain2的调用关系
+      auto It = CallRelationships.find(MergedChain1);
+      if (It != CallRelationships.end()) {
+        auto CallIt = It->second.find(MergedChain2);
+        if (CallIt != It->second.end()) {
+          // 调用关系奖励：与调用次数成正比，使用对数衰减避免过度支配
+          double CallBonus = std::log1p(CallIt->second) * CallRelationWeight;
+          Score += CallBonus;
+        }
+      }
+
+      // 检查MergedChain2 -> MergedChain1的调用关系（双向调用）
+      It = CallRelationships.find(MergedChain2);
+      if (It != CallRelationships.end()) {
+        auto CallIt = It->second.find(MergedChain1);
+        if (CallIt != It->second.end()) {
+          double CallBonus = std::log1p(CallIt->second) * CallRelationWeight;
+          Score += CallBonus;
+        }
+      }
+    }
+    return Score;
+  }
+
+  
+
+
+  
   /// Initialize the algorithm's data structures.
   void initialize(const ArrayRef<uint64_t> &NodeSizes,
                   const ArrayRef<uint64_t> &NodeCounts,
@@ -939,10 +1140,17 @@ private:
         !MergedNodes.getFirstNode()->isEntry())
       return MergeGainT();
 
-    // The gain for the new chain.
-    double NewScore = extTSPScore(MergedNodes, Jumps);
+    // 修改这里：使用增强的分数计算，传入被合并的两个链
+    double NewScore = enhancedExtTSPScore(MergedNodes, Jumps, 
+                                          const_cast<ChainT*>(ChainPred), 
+                                          const_cast<ChainT*>(ChainSucc));
     double CurScore = ChainPred->Score;
     return MergeGainT(NewScore - CurScore, MergeOffset, MergeType);
+    
+    // // The gain for the new chain.
+    // double NewScore = extTSPScore(MergedNodes, Jumps);
+    // double CurScore = ChainPred->Score;
+    // return MergeGainT(NewScore - CurScore, MergeOffset, MergeType);
   }
 
   /// Merge chain From into chain Into, update the list of active chains,
@@ -960,51 +1168,862 @@ private:
     Into->mergeEdges(From);
     From->clear();
 
-    // Update cached ext-tsp score for the new chain.
+    // 修改这里：更新缓存ext-tsp分数时使用增强版本
     ChainEdge *SelfEdge = Into->getEdge(Into);
     if (SelfEdge != nullptr) {
       MergedNodes = MergedNodesT(Into->Nodes.begin(), Into->Nodes.end());
       MergedJumpsT MergedJumps(&SelfEdge->jumps());
-      Into->Score = extTSPScore(MergedNodes, MergedJumps);
+      // 这里不传入链参数，因为这是计算单个链的内部分数
+      uint64_t CurAddr = 0;
+      MergedNodes.forEach([&](const NodeT *Node) {
+        Node->EstimatedAddr = CurAddr;
+        CurAddr += Node->Size;
+      });
+      double Score = 0;
+      MergedJumps.forEach([&](const JumpT *Jump) {
+        const NodeT *SrcBlock = Jump->Source;
+        const NodeT *DstBlock = Jump->Target;
+        Score += ::extTSPScore(SrcBlock->EstimatedAddr, SrcBlock->Size,
+                              DstBlock->EstimatedAddr, Jump->ExecutionCount,
+                              Jump->IsConditional);
+      });
+      Into->Score = Score;
     }
-
     // Remove the chain from the list of active chains.
     llvm::erase(HotChains, From);
 
     // Invalidate caches.
     for (auto EdgeIt : Into->Edges)
       EdgeIt.second->invalidateCache();
+
+    // // Update cached ext-tsp score for the new chain.
+    // ChainEdge *SelfEdge = Into->getEdge(Into);
+    // if (SelfEdge != nullptr) {
+    //   MergedNodes = MergedNodesT(Into->Nodes.begin(), Into->Nodes.end());
+    //   MergedJumpsT MergedJumps(&SelfEdge->jumps());
+    //   Into->Score = extTSPScore(MergedNodes, MergedJumps);
+    // }
+
+    // // Remove the chain from the list of active chains.
+    // llvm::erase(HotChains, From);
+
+    // // Invalidate caches.
+    // for (auto EdgeIt : Into->Edges)
+    //   EdgeIt.second->invalidateCache();
   }
 
   /// Concatenate all chains into the final order.
   std::vector<uint64_t> concatChains() {
+
+
+  const ChainT *EntryChain = nullptr;
     // Collect non-empty chains.
-    std::vector<const ChainT *> SortedChains;
-    for (ChainT &Chain : AllChains) {
-      if (!Chain.Nodes.empty())
-        SortedChains.push_back(&Chain);
+  std::vector<const ChainT *> SortedChains;
+  for (ChainT &Chain : AllChains) {
+    if (!Chain.Nodes.empty())
+      SortedChains.push_back(&Chain);
+    //std::cout << "Chain.Id:" << Chain.Id<<",Chain.ExecutionCount:"<< Chain.ExecutionCount<< ",Chain.Size:"<< Chain.Size<< ",Chain.density():"<< Chain.density() << std::endl;
+
+//    if (Chain.isEntry()) {
+//      EntryChain = &Chain;
+//      std::cout << "EntryChain->Id:"<< EntryChain->Id << std::endl;
+//    }
+  }
+  for (const ChainT* Chain : SortedChains) {
+      if (Chain->isEntry()) {
+          EntryChain = Chain;  // 
+          //std::cout << "EntryChain->Id:" << EntryChain->Id << std::endl;
+      }
+  }
+
+  //std::cout << "EntryChain->Id:" << EntryChain->Id<<",EntryChain->ExecutionCount:"<< EntryChain->ExecutionCount<< ",EntryChain->Size:"<< EntryChain->Size<< ",EntryChain->density():"<< EntryChain->density()<<",EntryChain->Nodes.size():"<<EntryChain->Nodes.size() << std::endl;
+
+  // Collect non-empty chains.
+  //std::cout << "/* Output Chain Relationship */" << std::endl;
+  DenseMap<const ChainT *, std::unordered_set<const ChainT *>> CallerMap;
+  for (const ChainEdge &Edge : AllEdges) {
+    ChainT *CallerChain = Edge.srcChain();
+    ChainT *CalleeChain = Edge.dstChain();
+    // 跳过空链
+    if (CallerChain->Nodes.empty() || CalleeChain->Nodes.empty()) {
+      continue;
     }
+    if (CallerChain != CalleeChain) {
+      CallerMap[CallerChain].insert(CalleeChain);
+    }
+  }
 
-    // Sorting chains by density in the decreasing order.
-    std::sort(SortedChains.begin(), SortedChains.end(),
-              [&](const ChainT *L, const ChainT *R) {
-                // Place the entry point at the beginning of the order.
-                if (L->isEntry() != R->isEntry())
-                  return L->isEntry();
+  DenseMap<const ChainT *, std::unordered_set<const ChainT *>> ReachableMap;
+  for (const auto &[Caller, Callees] : CallerMap) {
+    std::stack<const ChainT *> Stack;
+    Stack.push(Caller);
+    while (!Stack.empty()) {
+      const ChainT *Current = Stack.top();
+      Stack.pop();
 
+      auto It = CallerMap.find(Current);
+      if (It != CallerMap.end()) {
+        for (const ChainT *Next : It->second) {
+          if (ReachableMap[Caller].insert(Next).second) {
+            Stack.push(Next);
+          }
+        }
+      }
+      // for (const ChainT *Next : CallerMap[Current]) {
+      //   if (ReachableMap[Caller].insert(Next).second) {
+      //     Stack.push(Next);
+      //   }
+      // }
+    }
+  }
+/*
+  std::cout << " Output successors of EntryChain" << std::endl;
+  for (const ChainT *Chain :ReachableMap[EntryChain] ) {
+    std::cout << Chain->Id << " ";
+  }
+  std::cout << "" << std::endl;
+*/
+  /*
+  for (const ChainEdge &Edge : AllEdges) {
+    ChainT *CallerChain = Edge.srcChain();
+    ChainT *CalleeChain = Edge.dstChain();
+    //if (CallerChain != CalleeChain)
+    std::cout <<"CallerChain->Id:" <<CallerChain->Id<<",CalleeChain->Id:"<<CalleeChain->Id<< std::endl;
+  }
+  */
+  // Sorting chains by density in the decreasing order.
+  std::sort(SortedChains.begin(), SortedChains.end(),
+            [&](const ChainT *L, const ChainT *R) {
+               // Place the entry point at the beginning of the order.
+              if (L->isEntry() != R->isEntry())
+                return L->isEntry();
                 // Compare by density and break ties by chain identifiers.
                 return std::make_tuple(-L->density(), L->Id) <
                        std::make_tuple(-R->density(), R->Id);
               });
-
     // Collect the nodes in the order specified by their chains.
     std::vector<uint64_t> Order;
     Order.reserve(NumNodes);
-    for (const ChainT *Chain : SortedChains)
-      for (NodeT *Node : Chain->Nodes)
+    //std::cout << "/* Output Chain in A Function */" << std::endl;
+    for (const ChainT *Chain : SortedChains){
+      //std::cout << "Chain->Id:" << Chain->Id<<",Chain->ExecutionCount:"<< Chain->ExecutionCount<< ",Chain->Size:"<< Chain->Size<< ",Chain->density():"<< Chain->density() << std::endl;
+      //std::cout << std::endl;
+      //std::cout << "Chain->density():"<< Chain->density() << std::endl;
+      for (NodeT *Node : Chain->Nodes){
         Order.push_back(Node->Index);
+      }
+    }
     return Order;
   }
+
+/// Concatenate all chains into the final order.
+std::vector<uint64_t> concatChainsExtTspCallerShip() {
+  // Collect non-empty chains.
+  DenseMap<const ChainT *, std::unordered_set<const ChainT *>> CallerMap;
+  for (const ChainEdge &Edge : AllEdges) {
+    ChainT *CallerChain = Edge.srcChain();
+    ChainT *CalleeChain = Edge.dstChain();
+    if (CallerChain != CalleeChain) {
+      CallerMap[CallerChain].insert(CalleeChain);
+    }
+  }
+  DenseMap<const ChainT *, std::unordered_set<const ChainT *>> ReachableMap;
+  for (const auto &[Caller, Callees] : CallerMap) {
+    std::stack<const ChainT *> Stack;
+    Stack.push(Caller);
+    while (!Stack.empty()) {
+      const ChainT *Current = Stack.top();
+      Stack.pop();
+      for (const ChainT *Next : CallerMap[Current]) {
+        if (ReachableMap[Caller].insert(Next).second) {
+          Stack.push(Next);
+        }
+      }
+    }
+  }
+
+  std::vector<const ChainT *> SortedChains;
+  for (ChainT &Chain : AllChains) {
+    if (!Chain.Nodes.empty())
+      SortedChains.push_back(&Chain);
+  }
+
+  // Sorting chains by density in the decreasing order.
+  std::sort(SortedChains.begin(), SortedChains.end(),
+            [&](const ChainT *L, const ChainT *R) {
+              // Place the entry point at the beginning of the order.
+              // 入口放在最前面
+          if (L->isEntry() != R->isEntry())
+            return L->isEntry();
+          // 确保 ReachableMap 访问合法
+          bool L_to_R = ReachableMap.count(L) && ReachableMap[L].count(R);
+          bool R_to_L = ReachableMap.count(R) && ReachableMap[R].count(L);
+
+          // 严格确保弱序性，防止 std::sort 递归爆炸
+          if (L_to_R && !R_to_L) return true;
+          if (R_to_L && !L_to_R) return false;
+
+          if (L->density() != R->density())
+            return (L->density() > R->density());
+          if (L->ExecutionCount != R->ExecutionCount)
+            return (L->ExecutionCount > R->ExecutionCount);
+
+          if (L->Id != R->Id)
+            return (L->Id < R->Id);
+          return true;
+  });
+
+  // Collect the nodes in the order specified by their chains.
+  std::vector<uint64_t> Order;
+  Order.reserve(NumNodes);
+  //std::cout << "/* Input the SortChains */" << std::endl;
+  for (const ChainT *Chain : SortedChains){
+    //std::cout << "Chain->Id:" << Chain->Id<<",Chain->ExecutionCount:"<< Chain->ExecutionCount<< ",Chain->Size:"<< Chain->Size<< ",Chain->density():"<< Chain->density() << std::endl;
+    //std::cout << std::endl;
+    //std::cout << "Chain->density():"<< Chain->density() << std::endl;
+    for (NodeT *Node : Chain->Nodes){
+      Order.push_back(Node->Index);
+    }
+  }
+  return Order;
+}
+
+
+
+std::vector<uint64_t> concatChainsExttspApplyCallerDFSHotspot() {
+
+  DenseMap<const ChainT *, std::unordered_set<const ChainT *>> CallerMap;
+  DenseMap<const ChainT *, std::unordered_set<const ChainT *>> CalleeMap;
+  const ChainT *EntryChain = nullptr;
+
+    //先收集非空链，再寻找入口点
+  std::vector<const ChainT *> DesignedNonZeroChains;
+  int AllChainNumber = 0;
+  for (ChainT &Chain : AllChains) {
+    AllChainNumber+=1;
+    if (!Chain.Nodes.empty())
+      DesignedNonZeroChains.push_back(&Chain);
+  }
+  std::vector<double> Weights;
+  double TotalWeight = 0;
+  // 代码本身存在bug，有多个index为0的情况，但是有些是节点数目为空的，用不了
+  for (const ChainT* Chain : DesignedNonZeroChains) {
+    if (Chain->isEntry()) {
+      EntryChain = Chain;
+      //std::cout << "EntryChain->Id:" << EntryChain->Id << std::endl;
+    }
+    Weights.push_back(Chain->ExecutionCount);
+    TotalWeight += Chain->ExecutionCount;
+  }
+
+  std::sort(Weights.begin(), Weights.end(), std::greater<>());
+  int TotalCount = Weights.size();
+  double TotalThreholdCount=TotalWeight * CdsortCallThreshold;
+  double Threshold;
+  double SummayWeight=0;
+  for (int i = 0; i <TotalCount ; i++)
+  {
+    SummayWeight+=Weights[i];
+    if (SummayWeight > TotalThreholdCount)
+    {
+      Threshold=Weights[i];
+      //std::cout << "Threshold:"<<Threshold<< std::endl;
+      break;
+    }
+  }
+
+  std::unordered_map<const ChainT *, std::unordered_map<const ChainT *, std::pair<int, bool>>> CallerToCallee;  
+  for (const ChainEdge &Edge : AllEdges) {
+      ChainT *CallerChain = Edge.srcChain();
+      ChainT *CalleeChain = Edge.dstChain();
+      if (CallerChain != CalleeChain) {
+        CallerMap[CallerChain].insert(CalleeChain);
+        CalleeMap[CalleeChain].insert(CallerChain);
+        int CallCount = 0;
+        for (auto *Jump : Edge.jumps()) {
+            CallCount += Jump->ExecutionCount;  // 计算调用权重
+        }
+        CallerToCallee[CallerChain][CalleeChain] = std::make_pair(CallCount, false);
+      }
+  }
+  std::vector<const ChainT *> SortedChains;
+  std::queue<const ChainT *> ChainQueue;
+  std::unordered_set<const ChainT *> Processed;
+
+  std::unordered_map<const ChainT *, bool> HasPredecessor;
+  std::unordered_map<const ChainT *, int> InDegree;
+  for (const auto &[CallerChain, CalleeMap] : CallerToCallee) {
+    if (!HasPredecessor.count(CallerChain)) {  
+        HasPredecessor[CallerChain] = false;
+    }
+    for (const auto &[CalleeChain, _] : CalleeMap) {
+        HasPredecessor[CalleeChain] = true;
+        InDegree[CalleeChain] += 1;
+    }
+  }
+  for (const auto &Pair : InDegree) {
+      const ChainT *CalleeChain = Pair.first;
+      int Degree = Pair.second;
+  
+      if (Degree == 1) {
+        for (auto &CallerPair : CallerToCallee) {
+          if (CallerPair.second.count(CalleeChain)) {
+              CallerPair.second[CalleeChain].second = true;
+              break;
+          }
+        }
+      } else if (Degree > 1) {
+          int MaxCallCount = 0;
+          ChainT *MaxCaller = nullptr;
+          for (auto &CallerPair : CallerToCallee) {
+              if (CallerPair.second.count(CalleeChain)) {
+                int CallCount = CallerPair.second[CalleeChain].first;
+                if ((CallCount > MaxCallCount)) {
+                  MaxCallCount = CallCount;
+                  MaxCaller = const_cast<ChainT *>(CallerPair.first);
+                }
+              }
+          }  
+          if (MaxCaller) {
+              CallerToCallee[MaxCaller][CalleeChain].second = true;
+          }
+      }
+  }
+
+  std::stack<const ChainT *> ChainStack;
+  std::unordered_set<const ChainT *> Visited;
+  ChainStack.push(EntryChain);
+  SortedChains.push_back(EntryChain);
+  Visited.insert(EntryChain);
+  while (!ChainStack.empty()) {
+    const ChainT *Current = ChainStack.top();
+    ChainStack.pop();
+    // 遍历当前 Chain 的后继
+    std::vector<std::pair<const ChainT *, int>> Successors;
+    if (CallerMap.count(Current)) {
+      for (const ChainT *Callee : CallerMap[Current]) {
+        auto &CalleeData = CallerToCallee[Current][Callee];
+        int CallCount = CalleeData.first;
+        Successors.emplace_back(Callee, CallCount);
+      }
+      // 按调用次数降序排列
+      std::sort(Successors.begin(), Successors.end(), [&](const auto &A, const auto &B) {
+          return A.second > B.second;
+      });
+      for (auto it = Successors.rbegin(); it != Successors.rend(); ++it) {
+        if ((Visited.find(it->first) == Visited.end()) && (it->first->ExecutionCount >=Threshold)  ) {
+          auto &CalleeData = CallerToCallee[Current][it->first];
+          bool IsSelected = CalleeData.second;
+          if (IsSelected)
+            SortedChains.push_back(it->first);
+          ChainStack.push(it->first);
+          Visited.insert(it->first);
+        }
+      }
+    }
+  }
+
+  int RemainChainNumber=0;
+  std::vector<const ChainT *> RemainingChains;
+  for (const ChainT &Chain : AllChains) {
+    if (std::find(SortedChains.begin(), SortedChains.end(), &Chain) == SortedChains.end()) {
+      if (std::find(RemainingChains.begin(), RemainingChains.end(), &Chain) == RemainingChains.end()) {
+        RemainingChains.push_back(&Chain);
+        RemainChainNumber+=1;
+      }
+    }
+  }
+  //std::cout << "SortChainNumber: "<<SortedChains.size() << std::endl;
+  //std::cout << "AllChainNumber: "<<AllChainNumber << std::endl;
+  //std::cout << "RemainChainNumber: "<<RemainChainNumber << std::endl;
+
+  std::sort(RemainingChains.begin(), RemainingChains.end(), [&](const ChainT *A, const ChainT *B) {
+    return A->density() > B->density();
+  });
+  for (const ChainT *Chain : RemainingChains) {
+    SortedChains.push_back(Chain);
+  }
+
+  std::vector<const ChainT *> uniqueChains;
+  for (const auto& chain : SortedChains) {
+    if (std::find(uniqueChains.begin(), uniqueChains.end(), chain) == uniqueChains.end()) {
+        uniqueChains.push_back(chain);
+    }
+  }
+  SortedChains = std::move(uniqueChains);
+
+  std::vector<const ChainT *> ZeroWeightChains;
+  auto NewEnd = std::stable_partition(SortedChains.begin(), SortedChains.end(), 
+    [&](const ChainT *Chain) {
+        if (Chain->density() == 0) {
+            ZeroWeightChains.push_back(Chain);
+            return false;
+        }
+        return true;
+    }
+  );
+  SortedChains.erase(NewEnd, SortedChains.end());
+
+  SortedChains.insert(SortedChains.end(), ZeroWeightChains.begin(), ZeroWeightChains.end());
+
+  std::vector<uint64_t> Order;
+  Order.reserve(NumNodes);
+  for (const ChainT *Chain : SortedChains){
+    if (!Chain->Nodes.empty()) {
+      //std::cout << "Chain->Id:" << Chain->Id<<",Chain->ExecutionCount:"<< Chain->ExecutionCount<< ",Chain->Size:"<< Chain->Size<< ",Chain->density():"<< Chain->density() << std::endl;
+      for (NodeT *Node : Chain->Nodes){
+        Order.push_back(Node->Index);
+      }
+    }
+  }
+  return Order;
+}
+
+
+//ext-tsp-dfs alg
+std::vector<uint64_t> concatChainsExttspApplyCallerDFS() {
+
+
+  DenseMap<const ChainT *, std::unordered_set<const ChainT *>> CallerMap;
+//  DenseMap<const ChainT *, std::unordered_set<const ChainT *>> CalleeMap;
+  const ChainT *EntryChain = nullptr;
+
+    //先收集非空链，再寻找入口点
+  std::vector<const ChainT *> DesignedNonZeroChains;
+  int AllChainNumber = 0;
+  for (ChainT &Chain : AllChains) {
+    if (!Chain.Nodes.empty()){
+      DesignedNonZeroChains.push_back(&Chain);
+      AllChainNumber+=1;
+    }
+  }
+  // 代码本身存在bug，有多个index为0的情况，但是有些是节点数目为空的，用不了
+  for (const ChainT* Chain : DesignedNonZeroChains) {
+    if (Chain->isEntry()) {
+          EntryChain = Chain; 
+          //std::cout << "EntryChain->Id:" << EntryChain->Id << std::endl;
+    }
+  }
+
+  std::unordered_map<const ChainT *, std::unordered_map<const ChainT *, std::pair<int, bool>>> CallerToCallee;  
+  for (const ChainEdge &Edge : AllEdges) {
+      ChainT *CallerChain = Edge.srcChain();
+      ChainT *CalleeChain = Edge.dstChain();
+      if (CallerChain != CalleeChain) {
+        CallerMap[CallerChain].insert(CalleeChain);
+  //      CalleeMap[CalleeChain].insert(CallerChain);
+        int CallCount = 0;
+        for (auto *Jump : Edge.jumps()) {
+            CallCount += Jump->ExecutionCount;  // 计算调用权重
+        }
+        CallerToCallee[CallerChain][CalleeChain] = std::make_pair(CallCount, false);
+      }
+  }
+  std::vector<const ChainT *> SortedChains;
+  std::queue<const ChainT *> ChainQueue;
+  std::unordered_set<const ChainT *> Processed;
+  std::unordered_map<const ChainT *, int> InDegree;
+  for (const auto &[CallerChain, CalleeMap] : CallerToCallee) {
+    for (const auto &[CalleeChain, _] : CalleeMap) {
+        InDegree[CalleeChain] += 1;
+    }
+  }
+
+  for (const auto &Pair : InDegree) {
+      const ChainT *CalleeChain = Pair.first;
+      int Degree = Pair.second;
+  
+      if (Degree == 1) {
+        for (auto &CallerPair : CallerToCallee) {
+          if (CallerPair.second.count(CalleeChain)) {
+              CallerPair.second[CalleeChain].second = true;
+              break;
+          }
+        }
+      } else if (Degree > 1) {
+          int MaxCallCount = 0;
+          ChainT *MaxCaller = nullptr;
+          for (auto &CallerPair : CallerToCallee) {
+              if (CallerPair.second.count(CalleeChain)) {
+                int CallCount = CallerPair.second[CalleeChain].first;
+                if ((CallCount > MaxCallCount)) {
+                  MaxCallCount = CallCount;
+                  MaxCaller = const_cast<ChainT *>(CallerPair.first);
+                }
+              }
+          }  
+          if (MaxCaller) {
+              CallerToCallee[MaxCaller][CalleeChain].second = true;
+          }
+      }
+  }
+
+  std::stack<const ChainT *> ChainStack;
+  std::unordered_set<const ChainT *> Visited;
+  ChainStack.push(EntryChain);
+  SortedChains.push_back(EntryChain);
+  Visited.insert(EntryChain);
+  while (!ChainStack.empty()) {
+    const ChainT *Current = ChainStack.top();
+    ChainStack.pop();
+    // 遍历当前 Chain 的后继
+    std::vector<std::pair<const ChainT *, int>> Successors;
+    if (CallerMap.count(Current)) {
+      for (const ChainT *Callee : CallerMap[Current]) {
+        auto &CalleeData = CallerToCallee[Current][Callee];
+        int CallCount = CalleeData.first;
+        Successors.emplace_back(Callee, CallCount);
+      }
+      // 按调用次数降序排列
+      std::sort(Successors.begin(), Successors.end(), [&](const auto &A, const auto &B) {
+          return A.second > B.second;
+      });
+      for (auto it = Successors.rbegin(); it != Successors.rend(); ++it) {
+        if (Visited.find(it->first) == Visited.end()) {
+            auto &CalleeData = CallerToCallee[Current][it->first];
+            bool IsSelected = CalleeData.second;
+            if (IsSelected){
+              SortedChains.push_back(it->first);
+              ChainStack.push(it->first);
+              Visited.insert(it->first);
+            }
+          }
+        }
+      }
+  }
+  
+  int RemainChainNumber=0;
+  std::vector<const ChainT *> RemainingChains;
+  for (const ChainT *Chain : DesignedNonZeroChains) {
+    if (std::find(SortedChains.begin(), SortedChains.end(), Chain) == SortedChains.end()) {
+      if (std::find(RemainingChains.begin(), RemainingChains.end(), Chain) == RemainingChains.end()) {
+        RemainingChains.push_back(Chain);
+        RemainChainNumber+=1;
+      }
+    }
+  }
+  //if ((AllChainNumber-RemainChainNumber)>1)
+  //{
+  //  std::cout << "RemainChainNumber:"<<RemainChainNumber << "AllChainNumber:"<<AllChainNumber<< std::endl;
+  //}
+  std::sort(RemainingChains.begin(), RemainingChains.end(), [&](const ChainT *A, const ChainT *B) {
+    return A->density() > B->density();
+  });
+  for (const ChainT *Chain : RemainingChains) {
+    SortedChains.push_back(Chain);
+  }
+
+  std::vector<const ChainT *> uniqueChains;
+  for (const auto& chain : SortedChains) {
+    if (std::find(uniqueChains.begin(), uniqueChains.end(), chain) == uniqueChains.end()) {
+        uniqueChains.push_back(chain);
+    }
+  }
+  SortedChains = std::move(uniqueChains);
+
+  std::vector<const ChainT *> ZeroWeightChains;
+  auto NewEnd = std::stable_partition(SortedChains.begin(), SortedChains.end(), 
+    [&](const ChainT *Chain) {
+        if (Chain->density() == 0) {
+            ZeroWeightChains.push_back(Chain);
+            return false;
+        }
+        return true;
+    }
+  );
+  SortedChains.erase(NewEnd, SortedChains.end());
+
+  SortedChains.insert(SortedChains.end(), ZeroWeightChains.begin(), ZeroWeightChains.end());
+
+  //std::cout << "SortChainNumber: "<<SortedChains.size() << std::endl;
+
+  std::vector<uint64_t> Order;
+  Order.reserve(NumNodes);
+  for (const ChainT *Chain : SortedChains){
+    if (!Chain->Nodes.empty()) {
+      //std::cout << "Chain->Id:" << Chain->Id<<",Chain->ExecutionCount:"<< Chain->ExecutionCount<< ",Chain->Size:"<< Chain->Size<< ",Chain->density():"<< Chain->density() << std::endl;
+      for (NodeT *Node : Chain->Nodes){
+        Order.push_back(Node->Index);
+      }
+    }
+  }
+  return Order;
+}
+
+
+
+/// Concatenate all chains into the final order.
+std::vector<uint64_t> concatChainsExtTspCallerShipExec() {
+  // Collect non-empty chains.
+  DenseMap<const ChainT *, std::unordered_set<const ChainT *>> CallerMap;
+  for (const ChainEdge &Edge : AllEdges) {
+    ChainT *CallerChain = Edge.srcChain();
+    ChainT *CalleeChain = Edge.dstChain();
+    if (CallerChain != CalleeChain) {
+      CallerMap[CallerChain].insert(CalleeChain);
+    }
+  }
+  DenseMap<const ChainT *, std::unordered_set<const ChainT *>> ReachableMap;
+  for (const auto &[Caller, Callees] : CallerMap) {
+    std::stack<const ChainT *> Stack;
+    Stack.push(Caller);
+    while (!Stack.empty()) {
+      const ChainT *Current = Stack.top();
+      Stack.pop();
+      for (const ChainT *Next : CallerMap[Current]) {
+        if (ReachableMap[Caller].insert(Next).second) {
+          Stack.push(Next);
+        }
+      }
+    }
+  }
+  DenseMap<const ChainT *, double> ChainWeight;
+  std::vector<const ChainT *> SortedChains;
+  for (ChainT &Chain : AllChains) {
+    if (!Chain.Nodes.empty()) {
+      SortedChains.push_back(&Chain);
+      double ExecutionCount = 0;
+      for (NodeT *Node : Chain.Nodes) {
+        ExecutionCount += static_cast<double>(Node->ExecutionCount);
+      }
+      ChainWeight[&Chain] = ExecutionCount;
+    }
+  }
+
+//  for (ChainT &Chain : AllChains) {
+//    if (!Chain.Nodes.empty())
+//      SortedChains.push_back(&Chain);
+//  }
+  
+  std::sort(SortedChains.begin(), SortedChains.end(),
+  [&](const ChainT *L, const ChainT *R) {
+      // 入口放在最前面
+      if (L->isEntry() != R->isEntry())
+          return L->isEntry();
+
+      // 确保 ReachableMap 访问合法
+      bool L_to_R = ReachableMap.count(L) && ReachableMap[L].count(R);
+      bool R_to_L = ReachableMap.count(R) && ReachableMap[R].count(L);
+
+      // 严格确保弱序性，防止 std::sort 递归爆炸
+      if (L_to_R && !R_to_L) return true;
+      if (R_to_L && !L_to_R) return false;
+      if (ChainWeight[L] != ChainWeight[R])
+        return (ChainWeight[L] > ChainWeight[R]);
+//      if (L->ExecutionCount != R->ExecutionCount)
+//        return (L->ExecutionCount > R->ExecutionCount);
+      if (L->Id != R->Id)
+        return (L->Id < R->Id);
+      return true;
+  });
+
+  // Collect the nodes in the order specified by their chains.
+  std::vector<uint64_t> Order;
+  Order.reserve(NumNodes);
+  for (const ChainT *Chain : SortedChains)
+    for (NodeT *Node : Chain->Nodes)
+      Order.push_back(Node->Index);
+  return Order;
+}
+
+void checkChainCounts(const std::vector<const ChainT *> &SortedChains, 
+                      const std::vector<ChainT> &AllChains) {
+    // 计算 AllChains 中非空 Chain 的数量
+    //size_t NonEmptyChainCount = std::count_if(AllChains.begin(), AllChains.end(),
+    //                                          [](const ChainT &Chain) { return !Chain.Nodes.empty(); });
+
+    // 输出统计信息
+    //std::cout << "Expected non-empty chains: " << NonEmptyChainCount << std::endl;
+    //std::cout << "SortedChains size: " << SortedChains.size() << std::endl;
+
+  /*  
+    // 输出 SortedChains 中的 Chain ID
+    std::cout <<"-------------------------" <<std::endl;
+    std::cout << "SortedChains Order: ";
+    for (const ChainT *Chain : SortedChains) {
+        std::cout << Chain->Id << " ";
+    }
+    std::cout << std::endl;
+    // 输出 AllChains 中非空的 Chain ID
+    std::cout << "Non-empty AllChains Order: ";
+    for (const ChainT &Chain : AllChains) {
+        if (!Chain.Nodes.empty()) {
+            std::cout << Chain.Id << " ";
+        }
+    }
+    std::cout << std::endl;
+    std::cout <<"-------------------------" <<std::endl;
+*/
+
+    // 额外的检测逻辑（可选）
+//    if (SortedChains.size() != NonEmptyChainCount) {
+//        std::cout << "Error: Mismatch in chain count! Expected: " << NonEmptyChainCount
+//                  << ", Got: " << SortedChains.size() << std::endl;
+//    }
+}
+
+
+
+std::vector<uint64_t> concatChainsExtTspCallerLevel() {
+  using ChainCallPair = std::pair<int, const ChainT *>;
+  
+  // 使用 unordered_map 存储调用图，减少哈希冲突
+  std::unordered_map<const ChainT *, std::vector<ChainCallPair>> CallGraph;
+
+  // 构建 Caller -> (Callee, CallCount) 映射，并 **提前排序**
+  for (const ChainEdge &Edge : AllEdges) {
+    ChainT *CallerChain = Edge.srcChain();
+    ChainT *CalleeChain = Edge.dstChain();
+    if (CallerChain != CalleeChain) {
+      int CallCount = 0;
+      for (auto *Jump : Edge.jumps()) {
+        CallCount += Jump->ExecutionCount;  // 计算调用权重
+      }
+      CallGraph[CallerChain].emplace_back(CallCount, CalleeChain);
+    }
+  }
+
+  // **提前排序 Successors，按 CallCount 降序**
+  for (auto &[_, Successors] : CallGraph) {
+    std::sort(Successors.begin(), Successors.end(), std::greater<>());
+  }
+
+  // 查找入口点
+  std::vector<const ChainT *> EntryChains;
+  for (ChainT &Chain : AllChains) {
+    if (Chain.isEntry()) {
+      EntryChains.push_back(&Chain);
+    }
+  }
+
+  // **使用 priority_queue 代替 queue + sort**
+  std::vector<const ChainT *> SortedChains;
+  std::priority_queue<ChainCallPair> PQ;  // 最大堆（权重高的先出）
+
+  // 处理所有入口点
+  for (const ChainT *Entry : EntryChains) {
+    PQ.emplace(INT_MAX, Entry);  // 入口点优先级最高
+  }
+
+  std::unordered_set<const ChainT *> Visited;
+
+  while (!PQ.empty()) {
+    auto [_, Current] = PQ.top();
+    PQ.pop();
+
+    if (Visited.count(Current)) continue;
+    Visited.insert(Current);
+
+    SortedChains.push_back(Current);
+
+    // 按顺序加入队列
+    for (const auto &[CallCount, NextChain] : CallGraph[Current]) {
+      if (!Visited.count(NextChain)) {
+        PQ.emplace(CallCount, NextChain);
+      }
+    }
+  }
+
+  // **生成最终顺序**
+  std::vector<uint64_t> Order;
+  Order.reserve(NumNodes);
+  for (const ChainT *Chain : SortedChains) {
+    for (NodeT *Node : Chain->Nodes) {
+      Order.push_back(Node->Index);
+    }
+  }
+  checkChainCounts(SortedChains, AllChains);
+  return Order;
+}
+
+
+/*
+  /// Concatenate all chains into the final order.
+  std::vector<uint64_t> concatChainsExtTspCallerShip() {
+    // Collect chains and calculate density stats for sorting.
+    //std::cout<<"Collect chains and calculate density stats for sorting" <<std::endl;
+    std::vector<const ChainT *> SortedChains;
+    DenseMap<const ChainT *, std::unordered_set<const ChainT *>> CallerMap;
+
+  // 解析调用关系并填充 CallerMap
+  for (const ChainEdge &Edge : AllEdges) {
+    ChainT *CallerChain = Edge.srcChain();
+    ChainT *CalleeChain = Edge.dstChain();
+    if (CallerChain != CalleeChain) {
+      CallerMap[CallerChain].insert(CalleeChain);
+    }
+  }
+
+  for (ChainT &Chain : AllChains) {
+    if (!Chain.Nodes.empty()) {
+      SortedChains.push_back(&Chain);
+    }
+  }
+  
+    for (ChainT &Chain : AllChains) {
+        if (!Chain.Nodes.empty()) {
+            SortedChains.push_back(&Chain);
+            for (NodeT *Node : Chain.Nodes) {
+                // 构建 Caller 关系
+                for (JumpT *Jump : Node->InJumps) {
+                    if (Jump->Source->CurChain != &Chain) {
+                        CallerMap[&Chain].insert(Jump->Source->CurChain);
+                    }
+                }
+              }
+            assert(Size > 0 && "a chain of zero size");
+        }
+    }
+
+    // Topological sorting based on caller relationships.
+    // std::cout<<"Topological sorting based on caller relationships." <<std::endl;
+    std::unordered_map<const ChainT *, int> InDegree;
+    for (const auto &[Chain, Callers] : CallerMap) {
+        for (const ChainT *Caller : Callers) {
+            InDegree[Chain]++;
+        }
+    }
+
+    //寻找入度为0的节点，作为队列的入口点。
+    //std::cout<<"Find Zero Node" <<std::endl;
+    std::queue<const ChainT *> Queue;
+    for (const ChainT *Chain : SortedChains) {
+        if (InDegree[Chain] == 0) {
+            Queue.push(Chain);
+        }
+    }
+
+    //std::cout<<"while (!Queue.empty())" <<std::endl;
+    std::vector<const ChainT *> FinalChainOrder;
+    while (!Queue.empty()) {
+        const ChainT *Chain = Queue.front();
+        Queue.pop();
+        FinalChainOrder.push_back(Chain);
+        for (const ChainT *Callee : CallerMap[Chain]) {
+            if (--InDegree[Callee] == 0) {
+                Queue.push(Callee);
+            }
+        }
+    }
+
+    // Sort chains by density within the same caller-level.
+    std::stable_sort(FinalChainOrder.begin(), FinalChainOrder.end(),
+        [&](const ChainT *L, const ChainT *R) {
+            return std::make_tuple(-L->density(), L->Id) <
+            std::make_tuple(-R->density(), R->Id);
+        });
+
+    // Collect nodes in the final order.
+    //std::cout<<"std::vector<uint64_t> Order;" <<std::endl;
+    std::vector<uint64_t> Order;
+    Order.reserve(NumNodes);
+    for (const ChainT *Chain : SortedChains)
+        for (NodeT *Node : Chain->Nodes)
+            Order.push_back(Node->Index);
+    return Order;
+  }
+*/
+
 
 private:
   /// The number of nodes in the graph.
@@ -1047,9 +2066,33 @@ public:
   std::vector<uint64_t> run() {
     // Merge pairs of chains while improving the objective.
     mergeChainPairs();
-
+    
     // Collect nodes from all the chains.
-    return concatChains();
+    if (CdsortApplyCallRelationShip)
+    {
+      return concatChainsCdsortCallerShip();
+    }else if (CdsortApplyCallHotspot)
+    {
+      return concatChainsCdsortCallerHotspot();
+    } else if (CdsortApplyCallLevel)
+    {
+      return concatChainsCdsortCallerLevel();
+    }else if (CdsortApplyCallerDFS)
+    {
+      return concatChainsCdsortCallerDFS();
+    }else if(CdsortApplyCallerDFSOtherJob){
+      return concatChainsCdsortCallerDFSOtherJob();
+    }else if (CdsortApplyCallerDFSChainSelect)
+    {
+      return concatChainsCdsortCallerDFSChainSelect();
+    } else if (CdsortApplyCallRelationShipExec)
+    {
+      return concatChainsCdsortCallerShipExec();
+    }else
+    {
+      return concatChains();
+    }
+    //return concatChainsCallerShip();
   }
 
 private:
@@ -1336,9 +2379,29 @@ private:
 
   /// Concatenate all chains into the final order.
   std::vector<uint64_t> concatChains() {
+ /*
+    for (const ChainEdge &Edge : AllEdges) {
+      ChainT *CallerChain = Edge.srcChain();
+      ChainT *CalleeChain = Edge.dstChain();
+      //if (CallerChain != CalleeChain)
+      std::cout <<"CallerChain->Id:" <<CallerChain->Id<<",CalleeChain->Id:"<<CalleeChain->Id<< std::endl;
+    }
+*/
+  /*
+    int EntryNumber=0;
+    std::vector<const ChainT *> EntryChains;
+    for (ChainT &Chain : AllChains) {
+      if (Chain.isEntry()) {
+        EntryChains.push_back(&Chain);
+        EntryNumber+=1;
+      }
+    }
+    std::cout << "EntryNumber: "<<EntryNumber << std::endl;
+*/
     // Collect chains and calculate density stats for their sorting.
     std::vector<const ChainT *> SortedChains;
     DenseMap<const ChainT *, double> ChainDensity;
+    DenseMap<const ChainT *, double> ChainWeight;
     for (ChainT &Chain : AllChains) {
       if (!Chain.Nodes.empty()) {
         SortedChains.push_back(&Chain);
@@ -1351,6 +2414,7 @@ private:
         }
         assert(Size > 0 && "a chain of zero size");
         ChainDensity[&Chain] = ExecutionCount / Size;
+        ChainWeight[&Chain] = ExecutionCount;
       }
     }
 
@@ -1367,11 +2431,1193 @@ private:
     // Collect the nodes in the order specified by their chains.
     std::vector<uint64_t> Order;
     Order.reserve(NumNodes);
-    for (const ChainT *Chain : SortedChains)
-      for (NodeT *Node : Chain->Nodes)
+    for (const ChainT *Chain : SortedChains){
+      //std::cout << "ChainWeight[Chain] in SortedChains:" <<ChainWeight[Chain]<< std::endl;
+      for (NodeT *Node : Chain->Nodes){
         Order.push_back(Node->Index);
+      }
+    }
     return Order;
   }
+
+
+  void compareChains(const std::vector<const ChainT *> &SortedChains, const std::vector<ChainT> &AllChains) {
+    std::unordered_set<const ChainT *> SortedSet(SortedChains.begin(), SortedChains.end());
+    std::unordered_set<const ChainT *> AllSet;
+
+    for (const ChainT &Chain : AllChains) {
+        AllSet.insert(&Chain);
+    }
+
+    int commonCount = 0;
+    int onlyInSorted = 0;
+    int onlyInAll = 0;
+
+    // 计算公共元素个数 & 只属于 SortedChains 的元素
+    for (const ChainT *Chain : SortedChains) {
+        if (AllSet.count(Chain)) {
+            commonCount++;
+        } else {
+            onlyInSorted++;
+        }
+    }
+
+    // 计算只属于 AllChains 的元素
+    for (const ChainT *Chain : AllSet) {
+        if (!SortedSet.count(Chain)) {
+            onlyInAll++;
+        }
+    }
+
+    //std::cout << "Common Elements: " << commonCount << std::endl;
+    //std::cout << "Only in SortedChains: " << onlyInSorted << std::endl;
+    //std::cout << "Only in AllChains: " << onlyInAll << std::endl;
+}
+
+
+void checkForDuplicates(const std::vector<const ChainT *> &SortedChains, 
+  const std::vector<ChainT> &AllChains) {
+  std::unordered_set<const ChainT *> SeenChains;
+  bool hasDuplicatesSort = false;
+  bool hasDuplicatesAll = false;
+  int DuplicateSort=0;
+  int DuplicateAll=0;
+  // 检查 SortedChains 是否有重复元素
+  for (const ChainT *Chain : SortedChains) {
+    if (!SeenChains.insert(Chain).second) {
+      //std::cout << "Duplicate in SortedChains: " << Chain << std::endl;
+      DuplicateSort+=1;
+      hasDuplicatesSort = true;
+    }
+  }
+
+  // 重新清空 set，检查 AllChains
+  SeenChains.clear();
+  for (const ChainT &Chain : AllChains) {
+    const ChainT *ChainPtr = &Chain;
+    if (!SeenChains.insert(ChainPtr).second) {
+      //std::cout << "Duplicate in AllChains: " << ChainPtr << std::endl;
+      DuplicateAll+=1;
+      hasDuplicatesAll = true;
+    }
+  }
+  /*
+  if (hasDuplicatesSort)
+  {
+    std::cout << "hasDuplicatesSort: "<< DuplicateSort<< std::endl;
+
+  }
+  if (hasDuplicatesAll)
+  {
+    std::cout << "hasDuplicatesAll: "<< DuplicateAll<< std::endl;
+
+  }
+  */
+}
+
+/// Concatenate all chains into the final order.
+std::vector<uint64_t> concatChainsCdsortCallerLevel() {
+  // Collect non-empty chains.
+  DenseMap<const ChainT *, std::unordered_set<const ChainT *>> CallerMap;
+  DenseMap<const ChainT *, double> ChainWeight;
+  ChainT *EntryChain = nullptr;
+  int AllChainNumber = 0;
+  for (ChainT &Chain : AllChains) {
+    AllChainNumber+=1;
+    double ExecutionCount = 0;
+    for (NodeT *Node : Chain.Nodes) {
+      ExecutionCount += static_cast<double>(Node->ExecutionCount);
+    }
+    ChainWeight[&Chain] = ExecutionCount;
+    if (Chain.isEntry()) {
+      EntryChain = &Chain;
+    }
+  }
+  /*
+  if (!EntryChain) {
+      std::cout << "No explicit EntryChain found." << std::endl;
+  }else if (CallerMap.count(EntryChain))
+  {
+    std::cout << "EntryChain Has Succ" << std::endl;
+  }else
+  {
+    std::cout << "EntryChain Has No Succ" << std::endl;
+  }
+  std::cout << "AllChainNumber: "<<AllChainNumber << std::endl;
+  */
+  for (const ChainEdge &Edge : AllEdges) {
+    ChainT *CallerChain = Edge.srcChain();
+    ChainT *CalleeChain = Edge.dstChain();
+    if (CallerChain != CalleeChain) {
+      CallerMap[CallerChain].insert(CalleeChain);
+    }
+  }
+
+  std::unordered_map<const ChainT *, std::unordered_map<const ChainT *, int>> CallerToCallee;  
+  // 构建 Caller -> Callee 和 Callee -> Caller 映射
+  for (const ChainEdge &Edge : AllEdges) {
+      ChainT *CallerChain = Edge.srcChain();
+      ChainT *CalleeChain = Edge.dstChain();
+      if (CallerChain != CalleeChain) {
+          int CallCount = 0;
+          for (auto *Jump : Edge.jumps()) {
+              CallCount += Jump->ExecutionCount;  // 计算调用权重
+          }
+          CallerToCallee[CallerChain][CalleeChain] += CallCount;
+      }
+  }
+  std::vector<const ChainT *> SortedChains;
+  // 进行深度优先遍历，优先遍历执行次数最大的后继
+  std::queue<const ChainT *> ChainQueue;
+  std::unordered_set<const ChainT *> Processed;
+
+//  if (EntryChain) {
+//    ChainQueue.push(EntryChain);
+//    Processed.insert(EntryChain);
+//    SortedChains.push_back(EntryChain);
+//  }
+
+
+  // 1. 记录所有出现过的 ChainT，并初始化标记
+  std::unordered_map<const ChainT *, bool> HasPredecessor;
+  std::unordered_map<const ChainT *, int> InDegree;
+  for (const auto &Pair : CallerToCallee) {
+      const ChainT *CallerChain = Pair.first;
+      HasPredecessor[CallerChain] = false; // 先假设没有前驱
+      for (const auto &CalleePair : Pair.second) {
+          const ChainT *CalleeChain = CalleePair.first;
+          HasPredecessor[CalleeChain] = true; // 只要是被调用的，肯定有前驱
+          InDegree[CalleeChain]++;  // 计算入度
+      }
+  }
+
+  // 2. 找到入度为 0 的 ChainT（根节点）
+  std::vector<const ChainT *> RootChains;
+  for (const auto &Pair : HasPredecessor) {
+      const ChainT *Chain = Pair.first;
+      if (!Pair.second) { // 没有前驱的就是根节点
+        if (std::find(RootChains.begin(), RootChains.end(), Chain) == RootChains.end()) {
+          RootChains.push_back(Chain);
+        }
+      }
+  }
+  std::sort(RootChains.begin(), RootChains.end(), [&](const ChainT *A, const ChainT *B) {
+    return ChainWeight[A] > ChainWeight[B];
+  });
+  // 输出根节点数量
+  //std::cout << "Found " << RootChains.size() << " root chains." << std::endl;
+
+  for (const ChainT *RootChain : RootChains)
+  {
+    if (std::find(SortedChains.begin(), SortedChains.end(), RootChain) == SortedChains.end()) {
+      ChainQueue.push(RootChain);
+      SortedChains.push_back(RootChain);
+      //std::cout << "ChainWeight[RootChain] :" <<ChainWeight[RootChain]<< std::endl;
+    }
+    while (!ChainQueue.empty()) {
+      const ChainT *Current = ChainQueue.front();
+      ChainQueue.pop();
+      // 获取当前节点的所有后继，并按执行次数排序
+      std::vector<std::pair<const ChainT *, int>> Successors;
+      if (CallerMap.count(Current)) {
+        std::vector<std::pair<const ChainT *, int>> Successors;
+        for (const ChainT *Callee : CallerMap[Current]) {
+            int CallCount = CallerToCallee[Current][Callee];
+            Successors.emplace_back(Callee, CallCount);
+        }
+        std::sort(Successors.begin(), Successors.end(), [&](const auto &A, const auto &B) {
+          return A.second > B.second; // 按照 CallCount 降序排序
+        });
+        // 按照排序后的顺序插入队列，并确保不重复访问
+        for (const auto &Succ : Successors) {
+          if (std::find(SortedChains.begin(), SortedChains.end(), Succ.first) == SortedChains.end()) {
+            ChainQueue.push(Succ.first);
+            SortedChains.push_back(Succ.first);
+          }
+        }
+      }
+    }
+  }
+  //std::cout << "SortChainNumber: "<<SortedChains.size() << std::endl;
+  //compareChains(SortedChains,AllChains);
+  //checkForDuplicates(SortedChains,AllChains);
+  // 处理未被遍历的 ChainT，将其按照执行次数排序后加入 SortedChains
+  int RemainChainNumber=0;
+  std::vector<const ChainT *> RemainingChains;
+  for (const ChainT &Chain : AllChains) {
+    if (std::find(SortedChains.begin(), SortedChains.end(), &Chain) == SortedChains.end()) {
+      if (std::find(RemainingChains.begin(), RemainingChains.end(), &Chain) == RemainingChains.end()) {
+        RemainingChains.push_back(&Chain);
+        RemainChainNumber+=1;
+      }
+    }
+  }
+  //std::cout << "RemainChainNumber: "<<RemainChainNumber << std::endl;
+  std::sort(RemainingChains.begin(), RemainingChains.end(), [&](const ChainT *A, const ChainT *B) {
+    return ChainWeight[A] > ChainWeight[B];
+  });
+  for (const ChainT *Chain : RemainingChains) {
+    SortedChains.push_back(Chain);
+  }
+//  SortedChains.erase(
+//    std::unique(SortedChains.begin(), SortedChains.end()), 
+//    SortedChains.end()
+//  );
+  std::vector<const ChainT *> uniqueChains;
+  for (const auto& chain : SortedChains) {
+    if (std::find(uniqueChains.begin(), uniqueChains.end(), chain) == uniqueChains.end()) {
+        uniqueChains.push_back(chain);
+    }
+  }
+  SortedChains = std::move(uniqueChains);
+  //std::cout << "SortChainNumber: "<<SortedChains.size() << std::endl;
+  //compareChains(SortedChains,AllChains);
+  //checkForDuplicates(SortedChains,AllChains);
+  // Collect the nodes in the order specified by their chains.
+  std::vector<uint64_t> Order;
+  Order.reserve(NumNodes);
+  for (const ChainT *Chain : SortedChains){
+    //std::cout << "ChainWeight[Chain] in SortedChains:" <<ChainWeight[Chain]<< std::endl;
+    for (NodeT *Node : Chain->Nodes){
+      Order.push_back(Node->Index);
+      //std::cout <<Node->Index << std::endl;
+    }
+  }
+  //std::cout << "Get Orders successfully " << std::endl;
+  //std::cout << "Order.size():"<<Order.size() << std::endl;
+  return Order;
+}
+
+
+/// Concatenate all chains into the final order.
+std::vector<uint64_t> concatChainsCdsortCallerDFSOtherJob() {
+  // Collect non-empty chains.
+  DenseMap<const ChainT *, std::unordered_set<const ChainT *>> CallerMap;
+  DenseMap<const ChainT *, std::unordered_set<const ChainT *>> CalleeMap;
+  DenseMap<const ChainT *, double> ChainWeight;
+  DenseMap<const ChainT *, double> ChainDensity;
+
+  int AllChainNumber = 0;
+  for (ChainT &Chain : AllChains) {
+    AllChainNumber+=1;
+    double Size = 0;
+    double ExecutionCount = 0;
+    for (NodeT *Node : Chain.Nodes) {
+      Size += static_cast<double>(Node->Size);
+      ExecutionCount += static_cast<double>(Node->ExecutionCount);
+    }
+    ChainWeight[&Chain] = ExecutionCount;
+    ChainDensity[&Chain] = ExecutionCount / Size;
+  }
+
+  for (const ChainEdge &Edge : AllEdges) {
+      ChainT *CallerChain = Edge.srcChain();
+      ChainT *CalleeChain = Edge.dstChain();
+      if (CallerChain != CalleeChain) {
+          CallerMap[CallerChain].insert(CalleeChain);
+          CalleeMap[CalleeChain].insert(CallerChain);
+      }
+  }
+
+  std::unordered_map<const ChainT *, std::unordered_map<const ChainT *, int>> CallerToCallee;  
+  // 构建 Caller -> Callee 和 Callee -> Caller 映射
+  for (const ChainEdge &Edge : AllEdges) {
+      ChainT *CallerChain = Edge.srcChain();
+      ChainT *CalleeChain = Edge.dstChain();
+      if (CallerChain != CalleeChain) {
+          int CallCount = 0;
+          for (auto *Jump : Edge.jumps()) {
+              CallCount += Jump->ExecutionCount;  // 计算调用权重
+          }
+          CallerToCallee[CallerChain][CalleeChain] += CallCount;
+      }
+  }
+  std::vector<const ChainT *> SortedChains;
+  // 进行深度优先遍历，优先遍历执行次数最大的后继
+  std::queue<const ChainT *> ChainQueue;
+  std::unordered_set<const ChainT *> Processed;
+
+
+  // 1. 记录所有出现过的 ChainT，并初始化标记
+  std::unordered_map<const ChainT *, bool> HasPredecessor;
+  std::unordered_map<const ChainT *, int> InDegree;
+  for (const auto &[CallerChain, CalleeMap] : CallerToCallee) {
+    if (!HasPredecessor.count(CallerChain)) {  
+        HasPredecessor[CallerChain] = false;  // 只有第一次遇到 CallerChain 时设为 false
+    }
+
+    for (const auto &[CalleeChain, _] : CalleeMap) {
+        HasPredecessor[CalleeChain] = true; // 只要是被调用的，肯定有前驱
+        InDegree[CalleeChain] += 1;
+    }
+  }
+
+  // 2. 找到入度为 0 的 ChainT（根节点）
+  std::vector<const ChainT *> RootChains;
+  for (const auto &Pair : HasPredecessor) {
+      const ChainT *Chain = Pair.first;
+      if (!Pair.second) { // 没有前驱的就是根节点
+        if (std::find(RootChains.begin(), RootChains.end(), Chain) == RootChains.end()) {
+          RootChains.push_back(Chain);
+        }
+      }
+  }
+  for (const ChainT *RootChain : RootChains) {
+    std::stack<const ChainT *> ChainStack; // 使用栈进行 DFS
+    std::unordered_set<const ChainT *> Visited;
+    ChainStack.push(RootChain);
+    SortedChains.push_back(RootChain);
+    Visited.insert(RootChain);
+    while (!ChainStack.empty()) {
+      const ChainT *Current = ChainStack.top();
+      ChainStack.pop();
+      std::vector<std::pair<const ChainT *, int>> Successors;
+      if (CallerMap.count(Current)) {
+        for (const ChainT *Callee : CallerMap[Current]) {
+          Successors.emplace_back(Callee, ChainDensity[Callee]);
+        }
+        // 按执行次数降序排序
+        std::sort(Successors.begin(), Successors.end(), [&](const auto &A, const auto &B) {
+          return A.second > B.second;
+        });  
+        for (auto it = Successors.rbegin(); it != Successors.rend(); ++it) {
+          if (Visited.find(it->first) == Visited.end()) {
+            ChainStack.push(it->first);
+            SortedChains.push_back(it->first);
+            Visited.insert(it->first);
+          }
+        }
+      }
+    }
+  }
+  //std::cout << "SortChainNumber: "<<SortedChains.size() << std::endl;
+  //compareChains(SortedChains,AllChains);
+  //checkForDuplicates(SortedChains,AllChains);
+  // 处理未被遍历的 ChainT，将其按照执行次数排序后加入 SortedChains
+  int RemainChainNumber=0;
+  std::vector<const ChainT *> RemainingChains;
+  for (const ChainT &Chain : AllChains) {
+    if (std::find(SortedChains.begin(), SortedChains.end(), &Chain) == SortedChains.end()) {
+      if (std::find(RemainingChains.begin(), RemainingChains.end(), &Chain) == RemainingChains.end()) {
+        RemainingChains.push_back(&Chain);
+        RemainChainNumber+=1;
+      }
+    }
+  }
+  //std::cout << "RemainChainNumber: "<<RemainChainNumber << std::endl;
+  std::sort(RemainingChains.begin(), RemainingChains.end(), [&](const ChainT *A, const ChainT *B) {
+    return ChainDensity[A] > ChainDensity[B];
+  });
+  for (const ChainT *Chain : RemainingChains) {
+    SortedChains.push_back(Chain);
+    //std::cout << "ChainDensity[Chain]:"<< ChainDensity[Chain]<< " "<< std::endl;
+  }
+  
+  
+  //std::cout << std::endl;
+//  SortedChains.erase(
+//    std::unique(SortedChains.begin(), SortedChains.end()), 
+//    SortedChains.end()
+//  );
+  std::vector<const ChainT *> uniqueChains;
+  for (const auto& chain : SortedChains) {
+    if (std::find(uniqueChains.begin(), uniqueChains.end(), chain) == uniqueChains.end()) {
+        uniqueChains.push_back(chain);
+    }
+  }
+  SortedChains = std::move(uniqueChains);
+
+  //std::cout << "SortChainNumber: "<<SortedChains.size() << std::endl;
+  //compareChains(SortedChains,AllChains);
+  //checkForDuplicates(SortedChains,AllChains);
+  // Collect the nodes in the order specified by their chains.
+
+  std::vector<uint64_t> Order;
+  Order.reserve(NumNodes);
+  for (const ChainT *Chain : SortedChains){
+    if (!Chain->Nodes.empty()) {
+      //std::cout << "ChainWeight[Chain] in SortedChains:" <<ChainWeight[Chain]<< std::endl;
+      for (NodeT *Node : Chain->Nodes){
+        Order.push_back(Node->Index);
+        //std::cout <<Node->Index << std::endl;
+      }
+    }
+  }
+  return Order;
+}
+
+
+
+/// Concatenate all chains into the final order.
+std::vector<uint64_t> concatChainsCdsortCallerDFS() {
+  // Collect non-empty chains.
+  DenseMap<const ChainT *, std::unordered_set<const ChainT *>> CallerMap;
+  DenseMap<const ChainT *, std::unordered_set<const ChainT *>> CalleeMap;
+  DenseMap<const ChainT *, double> ChainWeight;
+  DenseMap<const ChainT *, double> ChainDensity;
+
+  ChainT *EntryChain = nullptr;
+  int AllChainNumber = 0;
+  int64_t AllExecution=0;
+  int64_t AllExecutionCount=0;
+  for (ChainT &Chain : AllChains) {
+    AllChainNumber+=1;
+    double Size = 0;
+    double ExecutionCount = 0;
+    for (NodeT *Node : Chain.Nodes) {
+      Size += static_cast<double>(Node->Size);
+      ExecutionCount += static_cast<double>(Node->ExecutionCount);
+    }
+    ChainWeight[&Chain] = ExecutionCount;
+    ChainDensity[&Chain] = ExecutionCount / Size;
+    if (ExecutionCount != 0)
+    {
+      AllExecution+=ExecutionCount;
+      AllExecutionCount+=1;
+    }
+  }
+  int64_t AverageExecution=AllExecution / AllExecutionCount;
+  //std::cout << "AllExecution in NonZero Chains:"<<AllExecution << std::endl;
+  //std::cout << "AverageExecution in NonZero Chains:"<<AverageExecution << std::endl;
+  std::vector<double> Weights;
+  double TotalWeight = 0;
+  for (const auto &Pair : ChainWeight) {
+    Weights.push_back(Pair.second);
+    TotalWeight += Pair.second;
+  }
+  //std::cout << "CdsortCallThreshold:"<<CdsortCallThreshold << std::endl;
+
+  std::sort(Weights.begin(), Weights.end(), std::greater<>());  // 降序排序
+  int TotalCount = Weights.size();
+  double TotalThreholdCount=TotalWeight * CdsortCallThreshold;
+  double Threshold;
+  double SummayWeight=0;
+  for (int i = 0; i <TotalCount ; i++)
+  {
+    SummayWeight+=Weights[i];
+    if (SummayWeight > TotalThreholdCount)
+    {
+      Threshold=Weights[i];
+      //std::cout << "Threshold:"<<Threshold<< std::endl;
+      break;
+    }
+  }
+  /*
+  if (!EntryChain) {
+      std::cout << "No explicit EntryChain found." << std::endl;
+  }else if (CallerMap.count(EntryChain))
+  {
+    std::cout << "EntryChain Has Succ" << std::endl;
+  }else
+  {
+    std::cout << "EntryChain Has No Succ" << std::endl;
+  }
+  std::cout << "AllChainNumber: "<<AllChainNumber << std::endl;
+  */
+  for (const ChainEdge &Edge : AllEdges) {
+      ChainT *CallerChain = Edge.srcChain();
+      ChainT *CalleeChain = Edge.dstChain();
+      if (CallerChain != CalleeChain) {
+          CallerMap[CallerChain].insert(CalleeChain);
+          CalleeMap[CalleeChain].insert(CallerChain);
+      }
+  }
+
+  std::unordered_map<const ChainT *, std::unordered_map<const ChainT *, int>> CallerToCallee;  
+  // 构建 Caller -> Callee 和 Callee -> Caller 映射
+  for (const ChainEdge &Edge : AllEdges) {
+      ChainT *CallerChain = Edge.srcChain();
+      ChainT *CalleeChain = Edge.dstChain();
+      if (CallerChain != CalleeChain) {
+          int CallCount = 0;
+          for (auto *Jump : Edge.jumps()) {
+              CallCount += Jump->ExecutionCount;  // 计算调用权重
+          }
+          CallerToCallee[CallerChain][CalleeChain] += CallCount;
+      }
+  }
+  std::vector<const ChainT *> SortedChains;
+  // 进行深度优先遍历，优先遍历执行次数最大的后继
+  std::queue<const ChainT *> ChainQueue;
+  std::unordered_set<const ChainT *> Processed;
+
+
+  // 1. 记录所有出现过的 ChainT，并初始化标记
+  std::unordered_map<const ChainT *, bool> HasPredecessor;
+  std::unordered_map<const ChainT *, int> InDegree;
+  for (const auto &[CallerChain, CalleeMap] : CallerToCallee) {
+    if (!HasPredecessor.count(CallerChain)) {  
+        HasPredecessor[CallerChain] = false;  // 只有第一次遇到 CallerChain 时设为 false
+    }
+
+    for (const auto &[CalleeChain, _] : CalleeMap) {
+        HasPredecessor[CalleeChain] = true; // 只要是被调用的，肯定有前驱
+        InDegree[CalleeChain] += 1;
+    }
+  }
+
+  // 2. 找到入度为 0 的 ChainT（根节点）
+  std::vector<const ChainT *> RootChains;
+  for (const auto &Pair : HasPredecessor) {
+      const ChainT *Chain = Pair.first;
+      if (!Pair.second) { // 没有前驱的就是根节点
+        if (std::find(RootChains.begin(), RootChains.end(), Chain) == RootChains.end()) {
+          RootChains.push_back(Chain);
+        }
+      }
+  }
+  std::sort(RootChains.begin(), RootChains.end(), [&](const ChainT *A, const ChainT *B) {
+    return ChainWeight[A] > ChainWeight[B];
+  });
+  // 输出根节点数量
+  //std::cout << "Found " << RootChains.size() << " root chains." << std::endl;
+
+  for (const ChainT *RootChain : RootChains) {
+    std::stack<const ChainT *> ChainStack; // 使用栈进行 DFS
+    std::unordered_set<const ChainT *> Visited;
+    ChainStack.push(RootChain);
+    SortedChains.push_back(RootChain);
+    Visited.insert(RootChain);
+    while (!ChainStack.empty()) {
+      const ChainT *Current = ChainStack.top();
+      ChainStack.pop();
+      std::vector<std::pair<const ChainT *, int>> Successors;
+      if (CallerMap.count(Current)) {
+        for (const ChainT *Callee : CallerMap[Current]) {
+          int CallCount = CallerToCallee[Current][Callee];
+          Successors.emplace_back(Callee, CallCount);
+        }
+        // 按执行次数降序排序
+        std::sort(Successors.begin(), Successors.end(), [&](const auto &A, const auto &B) {
+          return A.second > B.second;
+        });  
+        // **逆序入栈**（保证 CallCount 最大的最早出栈）
+        for (auto it = Successors.rbegin(); it != Successors.rend(); ++it) {
+          if (Visited.find(it->first) == Visited.end()) {
+            ChainStack.push(it->first);
+            SortedChains.push_back(it->first);
+            Visited.insert(it->first);
+          }
+        }
+      }
+    }
+  }
+  //std::cout << "SortChainNumber: "<<SortedChains.size() << std::endl;
+  //compareChains(SortedChains,AllChains);
+  //checkForDuplicates(SortedChains,AllChains);
+  // 处理未被遍历的 ChainT，将其按照执行次数排序后加入 SortedChains
+  int RemainChainNumber=0;
+  std::vector<const ChainT *> RemainingChains;
+  for (const ChainT &Chain : AllChains) {
+    if (std::find(SortedChains.begin(), SortedChains.end(), &Chain) == SortedChains.end()) {
+      if (std::find(RemainingChains.begin(), RemainingChains.end(), &Chain) == RemainingChains.end()) {
+        RemainingChains.push_back(&Chain);
+        RemainChainNumber+=1;
+      }
+    }
+  }
+  //std::cout << "RemainChainNumber: "<<RemainChainNumber << std::endl;
+  std::sort(RemainingChains.begin(), RemainingChains.end(), [&](const ChainT *A, const ChainT *B) {
+    return ChainWeight[A] > ChainWeight[B];
+  });
+  for (const ChainT *Chain : RemainingChains) {
+    SortedChains.push_back(Chain);
+  }
+//  SortedChains.erase(
+//    std::unique(SortedChains.begin(), SortedChains.end()), 
+//    SortedChains.end()
+//  );
+  std::vector<const ChainT *> uniqueChains;
+  for (const auto& chain : SortedChains) {
+    if (std::find(uniqueChains.begin(), uniqueChains.end(), chain) == uniqueChains.end()) {
+        uniqueChains.push_back(chain);
+    }
+  }
+  SortedChains = std::move(uniqueChains);
+
+
+  // 1. 先筛选出 ChainWeight[Chain] == 0 的链，并从 SortedChains 中移除
+  std::vector<const ChainT *> ZeroWeightChains;
+  auto NewEnd = std::stable_partition(SortedChains.begin(), SortedChains.end(), 
+    [&](const ChainT *Chain) {
+        if (ChainWeight[Chain] < Threshold) {//AverageExecution
+            ZeroWeightChains.push_back(Chain);
+            return false; // 让权重为零的链移动到后半部分
+        }
+        return true; // 保持非零权重链的位置
+    }
+  );
+  // 2. 移除原位置的零权重链（std::stable_partition 只是重新排列，需要手动擦除）
+  SortedChains.erase(NewEnd, SortedChains.end());
+
+  std::stable_sort(ZeroWeightChains.begin(), ZeroWeightChains.end(), 
+  [&](const ChainT *A, const ChainT *B) {
+      if (ChainWeight[B]==0)
+        return true;
+      if (ChainWeight[A]==0)
+        return false;
+      if (ChainDensity[A] != ChainDensity[B])
+        return ChainDensity[A] > ChainDensity[B];
+      else
+        return ChainWeight[A] > ChainWeight[B];
+    }
+  );
+
+  // 3. 将 ZeroWeightChains 追加到 SortedChains 末尾
+  SortedChains.insert(SortedChains.end(), ZeroWeightChains.begin(), ZeroWeightChains.end());
+
+  //std::cout << "SortChainNumber: "<<SortedChains.size() << std::endl;
+  //compareChains(SortedChains,AllChains);
+  //checkForDuplicates(SortedChains,AllChains);
+  // Collect the nodes in the order specified by their chains.
+
+  //std::cout << "SortedChains.front()->Id: "<<SortedChains.front()->Id<< std::endl;
+
+  std::vector<uint64_t> Order;
+  Order.reserve(NumNodes);
+  for (const ChainT *Chain : SortedChains){
+    if (!Chain->Nodes.empty()) {
+      //std::cout << "ChainWeight[Chain] in SortedChains:" <<ChainWeight[Chain]<< std::endl;
+      for (NodeT *Node : Chain->Nodes){
+        Order.push_back(Node->Index);
+        //std::cout <<Node->Index << std::endl;
+      }
+    }
+  }
+  return Order;
+}
+
+
+
+/// Concatenate all chains into the final order.
+std::vector<uint64_t> concatChainsCdsortCallerDFSChainSelect() {
+
+  // Collect non-empty chains.
+  DenseMap<const ChainT *, std::unordered_set<const ChainT *>> CallerMap;
+  DenseMap<const ChainT *, std::unordered_set<const ChainT *>> CalleeMap;
+  DenseMap<const ChainT *, double> ChainWeight;
+  DenseMap<const ChainT *, double> ChainDensity;
+  DenseMap<const ChainT *, double> ChainSize;
+
+  int AllChainNumber = 0;
+  for (ChainT &Chain : AllChains) {
+    AllChainNumber+=1;
+    double Size = 0;
+    double ExecutionCount = 0;
+    for (NodeT *Node : Chain.Nodes) {
+      Size += static_cast<double>(Node->Size);
+      ExecutionCount += static_cast<double>(Node->ExecutionCount);
+    }
+    ChainWeight[&Chain] = ExecutionCount;
+    ChainSize[&Chain] = Size;
+    ChainDensity[&Chain] = ExecutionCount / Size;
+  }
+  std::vector<double> Weights;
+  double TotalWeight = 0;
+  for (const auto &Pair : ChainWeight) {
+    Weights.push_back(Pair.second);
+    TotalWeight += Pair.second;
+  }
+  std::sort(Weights.begin(), Weights.end(), std::greater<>());
+  int TotalCount = Weights.size();
+  double TotalThreholdCount=TotalWeight * CdsortCallThreshold;
+  double Threshold;
+  double SummayWeight=0;
+  for (int i = 0; i <TotalCount ; i++)
+  {
+    SummayWeight+=Weights[i];
+    if (SummayWeight > TotalThreholdCount)
+    {
+      Threshold=Weights[i];
+      //std::cout << "Threshold:"<<Threshold<< std::endl;
+      break;
+    }
+  }
+  //std::cout << "AllChainNumber: "<<AllChainNumber << std::endl;
+  for (const ChainEdge &Edge : AllEdges) {
+      ChainT *CallerChain = Edge.srcChain();
+      ChainT *CalleeChain = Edge.dstChain();
+      if (CallerChain != CalleeChain) {
+          CallerMap[CallerChain].insert(CalleeChain);
+          CalleeMap[CalleeChain].insert(CallerChain);
+      }
+  }
+  std::unordered_map<const ChainT *, std::unordered_map<const ChainT *, std::pair<int, bool>>> CallerToCallee;  
+  for (const ChainEdge &Edge : AllEdges) {
+      ChainT *CallerChain = Edge.srcChain();
+      ChainT *CalleeChain = Edge.dstChain();
+      if (CallerChain != CalleeChain) {
+          int CallCount = 0;
+          for (auto *Jump : Edge.jumps()) {
+              CallCount += Jump->ExecutionCount;  // 计算调用权重
+          }
+          CallerToCallee[CallerChain][CalleeChain] = std::make_pair(CallCount, false);
+      }
+  }
+  std::vector<const ChainT *> SortedChains;
+  std::queue<const ChainT *> ChainQueue;
+  std::unordered_set<const ChainT *> Processed;
+
+  std::unordered_map<const ChainT *, bool> HasPredecessor;
+  std::unordered_map<const ChainT *, int> InDegree;
+  for (const auto &[CallerChain, CalleeMap] : CallerToCallee) {
+    if (!HasPredecessor.count(CallerChain)) {  
+        HasPredecessor[CallerChain] = false;
+    }
+
+    for (const auto &[CalleeChain, _] : CalleeMap) {
+        HasPredecessor[CalleeChain] = true;
+        InDegree[CalleeChain] += 1;
+    }
+  }
+
+  std::vector<const ChainT *> RootChains;
+  for (const auto &Pair : HasPredecessor) {
+      const ChainT *Chain = Pair.first;
+      if (!Pair.second) {
+        if (std::find(RootChains.begin(), RootChains.end(), Chain) == RootChains.end()) {
+          RootChains.push_back(Chain);
+        }
+      }
+  }
+
+  for (const auto &Pair : InDegree) {
+      const ChainT *CalleeChain = Pair.first;
+      int Degree = Pair.second;
+  
+      if (Degree == 1) {
+        for (auto &CallerPair : CallerToCallee) {
+          if (CallerPair.second.count(CalleeChain)) {
+              CallerPair.second[CalleeChain].second = true;
+              break;
+          }
+        }
+      } else if (Degree > 1) {
+          int MaxCallCount = 0;
+          ChainT *MaxCaller = nullptr;
+          for (auto &CallerPair : CallerToCallee) {
+              if (CallerPair.second.count(CalleeChain)) {
+                int CallCount = CallerPair.second[CalleeChain].first;
+                if ((CallCount > MaxCallCount)) {
+                  MaxCallCount = CallCount;
+                  MaxCaller = const_cast<ChainT *>(CallerPair.first);
+                }
+              }
+          }  
+          if (MaxCaller) {
+              CallerToCallee[MaxCaller][CalleeChain].second = true;
+          }
+      }
+  }
+  std::vector<std::vector<const ChainT *>> ChainsList;
+  std::map<std::vector<const ChainT *>, double> ChainAvgDensity;
+
+  for (const ChainT *RootChain : RootChains) {
+    std::vector<const ChainT *> ChainSeq;
+    std::stack<const ChainT *> ChainStack;
+    std::unordered_set<const ChainT *> Visited;
+    ChainStack.push(RootChain);
+    ChainSeq.push_back(RootChain);
+    Visited.insert(RootChain);
+    while (!ChainStack.empty()) {
+      const ChainT *Current = ChainStack.top();
+      ChainStack.pop();
+      // 遍历当前 Chain 的后继
+      std::vector<std::pair<const ChainT *, int>> Successors;
+      if (CallerMap.count(Current)) {
+        for (const ChainT *Callee : CallerMap[Current]) {
+          auto &CalleeData = CallerToCallee[Current][Callee];
+          int CallCount = CalleeData.first;
+          //bool IsSelected = CalleeData.second;
+          //if (IsSelected) {
+          Successors.emplace_back(Callee, CallCount);
+          //}
+        }
+        // 按调用次数降序排列
+        std::sort(Successors.begin(), Successors.end(), [&](const auto &A, const auto &B) {
+            return A.second > B.second;
+        });
+        for (auto it = Successors.rbegin(); it != Successors.rend(); ++it) {
+          if (Visited.find(it->first) == Visited.end()) {
+              auto &CalleeData = CallerToCallee[Current][it->first];
+              bool IsSelected = CalleeData.second;
+              if (IsSelected)
+              {
+                ChainSeq.push_back(it->first);
+              }
+              ChainStack.push(it->first);
+              Visited.insert(it->first);
+          }
+        }
+      }
+    }
+    ChainSeq.erase(std::remove_if(ChainSeq.begin(), ChainSeq.end(),
+    [&](const ChainT *Chain) {
+        return ChainWeight[Chain] < Threshold;
+    }), ChainSeq.end());
+    ChainsList.push_back(ChainSeq);
+    double SeqWeight = 0;
+    double SeqSize = 0;
+    double AvgDensity = 0;
+    //std::cout << "Before Change: AvgDensity: "<<AvgDensity<<",SeqWeight:"<<SeqWeight<<",SeqSize:"<<SeqSize<< std::endl;
+    for (const ChainT *Chain : ChainSeq) {
+      SeqWeight += ChainWeight[Chain];
+      SeqSize += ChainSize[Chain];
+    }
+    if (SeqSize != 0) {
+      AvgDensity = SeqWeight / SeqSize;
+      ChainAvgDensity[ChainSeq] = AvgDensity; 
+    } else {
+      AvgDensity = 0;  // 避免未定义行为
+      ChainAvgDensity[ChainSeq] = 0;
+    }
+    //std::cout << "After Change: AvgDensity: "<<AvgDensity<<",SeqWeight:"<<SeqWeight<<",SeqSize:"<<SeqSize<< std::endl;
+  }
+  std::sort(ChainsList.begin(), ChainsList.end(), [&](const std::vector<const ChainT *> &A, const std::vector<const ChainT *> &B) {
+    return ChainAvgDensity.at(A) > ChainAvgDensity.at(B);
+  });
+  for (const auto &ChainSeq : ChainsList) {
+    SortedChains.insert(SortedChains.end(), ChainSeq.begin(), ChainSeq.end());
+  }
+  //std::cout << "ChainsList.size():"<<ChainsList.size() << std::endl;
+  //std::cout << "SortChainNumber: "<<SortedChains.size() << std::endl;
+  int RemainChainNumber=0;
+  std::vector<const ChainT *> RemainingChains;
+  for (const ChainT &Chain : AllChains) {
+    if (std::find(SortedChains.begin(), SortedChains.end(), &Chain) == SortedChains.end()) {
+      if (std::find(RemainingChains.begin(), RemainingChains.end(), &Chain) == RemainingChains.end()) {
+        RemainingChains.push_back(&Chain);
+        RemainChainNumber+=1;
+      }
+    }
+  }
+  std::sort(RemainingChains.begin(), RemainingChains.end(), [&](const ChainT *A, const ChainT *B) {
+    return ChainWeight[A] > ChainWeight[B];
+  });
+  for (const ChainT *Chain : RemainingChains) {
+    SortedChains.push_back(Chain);
+  }
+
+  std::vector<const ChainT *> uniqueChains;
+  for (const auto& chain : SortedChains) {
+    if (std::find(uniqueChains.begin(), uniqueChains.end(), chain) == uniqueChains.end()) {
+        uniqueChains.push_back(chain);
+    }
+  }
+  SortedChains = std::move(uniqueChains);
+
+  std::vector<const ChainT *> ZeroWeightChains;
+  auto NewEnd = std::stable_partition(SortedChains.begin(), SortedChains.end(), 
+    [&](const ChainT *Chain) {
+        if (ChainWeight[Chain] < Threshold) {
+            ZeroWeightChains.push_back(Chain);
+            return false;
+        }
+        return true;
+    }
+  );
+  SortedChains.erase(NewEnd, SortedChains.end());
+  std::stable_sort(ZeroWeightChains.begin(), ZeroWeightChains.end(), 
+  [&](const ChainT *A, const ChainT *B) {
+      if (ChainWeight[B]==0)
+        return true;
+      if (ChainWeight[A]==0)
+        return false;
+      if (ChainDensity[A] != ChainDensity[B])
+        return ChainDensity[A] > ChainDensity[B];
+      else
+        return ChainWeight[A] > ChainWeight[B];
+    }
+  );
+  SortedChains.insert(SortedChains.end(), ZeroWeightChains.begin(), ZeroWeightChains.end());
+
+  //std::cout << "SortChainNumber: "<<SortedChains.size() << std::endl;
+
+  std::vector<uint64_t> Order;
+  Order.reserve(NumNodes);
+  for (const ChainT *Chain : SortedChains){
+      if (!Chain->Nodes.empty()) {
+      //std::cout << "ChainWeight[Chain] in SortedChains:" <<ChainWeight[Chain]<< std::endl;
+      for (NodeT *Node : Chain->Nodes){
+        Order.push_back(Node->Index);
+      }
+    }
+  }
+  return Order;
+}
+
+
+
+/// Concatenate all chains into the final order.
+std::vector<uint64_t> concatChainsCdsortCallerShip() {
+  DenseMap<const ChainT *, double> ChainWeight;
+  for (ChainT &Chain : AllChains) {
+    double ExecutionCount = 0;
+    for (NodeT *Node : Chain.Nodes) {
+      ExecutionCount += static_cast<double>(Node->ExecutionCount);
+    }
+    ChainWeight[&Chain] = ExecutionCount;
+  }
+  // Collect non-empty chains.
+  DenseMap<const ChainT *, std::unordered_set<const ChainT *>> CallerMap;
+  for (const ChainEdge &Edge : AllEdges) {
+    ChainT *CallerChain = Edge.srcChain();
+    ChainT *CalleeChain = Edge.dstChain();
+    if (CallerChain != CalleeChain) {
+      CallerMap[CallerChain].insert(CalleeChain);
+    }
+  }
+  DenseMap<const ChainT *, std::unordered_set<const ChainT *>> ReachableMap;
+  DenseMap<const ChainT *, double> ChainDensity;
+  std::vector<const ChainT *> SortedChains;
+  for (const auto &[Caller, Callees] : CallerMap) {
+    std::stack<const ChainT *> Stack;
+    Stack.push(Caller);
+    while (!Stack.empty()) {
+      const ChainT *Current = Stack.top();
+      Stack.pop();
+      for (const ChainT *Next : CallerMap[Current]) {
+        if (ReachableMap[Caller].insert(Next).second) {
+          Stack.push(Next);
+        }
+      }
+    }
+  }
+
+  for (ChainT &Chain : AllChains) {
+    if (!Chain.Nodes.empty()) {
+        SortedChains.push_back(&Chain);
+        double Size = 0;
+        double ExecutionCount = 0;
+        for (NodeT *Node : Chain.Nodes) {
+          Size += static_cast<double>(Node->Size);
+          ExecutionCount += static_cast<double>(Node->ExecutionCount);
+        }
+        assert(Size > 0 && "a chain of zero size");
+        ChainDensity[&Chain] = ExecutionCount / Size;
+    }
+  }
+
+  // Sorting chains by density in the decreasing order.
+  std::sort(SortedChains.begin(), SortedChains.end(),
+            [&](const ChainT *L, const ChainT *R) {
+              // Place the entry point at the beginning of the order.
+              // 入口放在最前面
+          //if (L->isEntry() != R->isEntry())
+          //  return L->isEntry();
+          // 确保 ReachableMap 访问合法
+          bool L_to_R = ReachableMap.count(L) && ReachableMap[L].count(R);
+          bool R_to_L = ReachableMap.count(R) && ReachableMap[R].count(L);
+
+          // 严格确保弱序性，防止 std::sort 递归爆炸
+          if (L_to_R && !R_to_L) return true;
+          if (R_to_L && !L_to_R) return false;
+
+          if (ChainDensity[L] != ChainDensity[R])
+            return (ChainDensity[L] > ChainDensity[R]);
+          if (L->Id != R->Id)
+            return (L->Id < R->Id);
+          return true;
+  });
+
+  // Collect the nodes in the order specified by their chains.
+  std::vector<uint64_t> Order;
+  Order.reserve(NumNodes);
+  for (const ChainT *Chain : SortedChains){
+    //std::cout << "ChainWeight[Chain] in SortedChains:" <<ChainWeight[Chain]<< std::endl;
+    for (NodeT *Node : Chain->Nodes){
+      Order.push_back(Node->Index);
+    }
+  }
+  return Order;
+}
+
+
+
+
+
+
+/// Concatenate all chains into the final order.
+std::vector<uint64_t> concatChainsCdsortCallerHotspot() {
+
+  DenseMap<const ChainT *, double> ChainWeight;
+  DenseMap<const ChainT *, double> ChainDensity;
+
+  int AllChainNumber = 0;
+  for (ChainT &Chain : AllChains) {
+    AllChainNumber+=1;
+    double Size = 0;
+    double ExecutionCount = 0;
+    for (NodeT *Node : Chain.Nodes) {
+      Size += static_cast<double>(Node->Size);
+      ExecutionCount += static_cast<double>(Node->ExecutionCount);
+    }
+    ChainWeight[&Chain] = ExecutionCount;
+    ChainDensity[&Chain] = ExecutionCount / Size;
+  }
+  std::vector<double> Weights;
+  double TotalWeight = 0;
+  for (const auto &Pair : ChainWeight) {
+    Weights.push_back(Pair.second);
+    TotalWeight += Pair.second;
+  }
+  //std::cout << "CdsortCallThreshold:"<<CdsortCallThreshold << std::endl;
+  std::sort(Weights.begin(), Weights.end(), std::greater<>());  // 降序排序
+  int TotalCount = Weights.size();
+  double TotalThreholdCount=TotalWeight * CdsortCallThreshold;
+  double Threshold;
+  double SummayWeight=0;
+  for (int i = 0; i <TotalCount ; i++)
+  {
+    SummayWeight+=Weights[i];
+    if (SummayWeight > TotalThreholdCount)
+    {
+      Threshold=Weights[i];
+      //std::cout << "Threshold:"<<Threshold<< std::endl;
+      break;
+    }
+  }
+  DenseMap<const ChainT *, bool> IsHotspot;
+  for (const auto &Pair : ChainWeight) {
+      IsHotspot[Pair.first] = (Pair.second >= Threshold);
+  }
+  // Collect non-empty chains.
+  DenseMap<const ChainT *, std::unordered_set<const ChainT *>> CallerMap;
+  for (const ChainEdge &Edge : AllEdges) {
+    ChainT *CallerChain = Edge.srcChain();
+    ChainT *CalleeChain = Edge.dstChain();
+    if (CallerChain != CalleeChain) {
+      CallerMap[CallerChain].insert(CalleeChain);
+    }
+  }
+  DenseMap<const ChainT *, std::unordered_set<const ChainT *>> ReachableMap;
+  for (const auto &[Caller, Callees] : CallerMap) {
+    std::stack<const ChainT *> Stack;
+    Stack.push(Caller);
+    while (!Stack.empty()) {
+      const ChainT *Current = Stack.top();
+      Stack.pop();
+      for (const ChainT *Next : CallerMap[Current]) {
+        if (ReachableMap[Caller].insert(Next).second) {
+          Stack.push(Next);
+        }
+      }
+    }
+  }
+  std::vector<const ChainT *> SortedChains;
+  for (ChainT &Chain : AllChains) {
+    if (!Chain.Nodes.empty())
+      SortedChains.push_back(&Chain);
+  }
+
+
+  // Sorting chains by density in the decreasing order.
+  std::sort(SortedChains.begin(), SortedChains.end(),
+            [&](const ChainT *L, const ChainT *R) {
+              // Place the entry point at the beginning of the order.
+              // 入口放在最前面
+          //if (L->isEntry() != R->isEntry())
+          //  return L->isEntry();
+          if (IsHotspot[L] != IsHotspot[R])
+              return IsHotspot[L];
+          //if (L->isEntry() != R->isEntry())
+          //  return L->isEntry();
+          // 确保 ReachableMap 访问合法
+          bool L_to_R = ReachableMap.count(L) && ReachableMap[L].count(R);
+          bool R_to_L = ReachableMap.count(R) && ReachableMap[R].count(L);
+          // 严格确保弱序性，防止 std::sort 递归爆炸
+          if (L_to_R && !R_to_L) return true;
+          if (R_to_L && !L_to_R) return false;
+
+          if (ChainDensity[L] != ChainDensity[R])
+            return (ChainDensity[L] > ChainDensity[R]);
+          if (ChainWeight[L] != ChainWeight[R])
+            return (ChainWeight[L] > ChainWeight[R]);
+          if (L->Id != R->Id)
+            return (L->Id < R->Id);
+          return true;
+  });
+
+  // Collect the nodes in the order specified by their chains.
+  std::vector<uint64_t> Order;
+  Order.reserve(NumNodes);
+  for (const ChainT *Chain : SortedChains){
+    //std::cout << "ChainWeight[Chain] in SortedChains:" <<ChainWeight[Chain]<< std::endl;
+    for (NodeT *Node : Chain->Nodes){
+      Order.push_back(Node->Index);
+    }
+  }
+  return Order;
+}
+
+
+
+
+
+/// Concatenate all chains into the final order.
+std::vector<uint64_t> concatChainsCdsortCallerShipExec() {
+  // Collect non-empty chains.
+  DenseMap<const ChainT *, std::unordered_set<const ChainT *>> CallerMap;
+  for (const ChainEdge &Edge : AllEdges) {
+    ChainT *CallerChain = Edge.srcChain();
+    ChainT *CalleeChain = Edge.dstChain();
+    if (CallerChain != CalleeChain) {
+      CallerMap[CallerChain].insert(CalleeChain);
+    }
+  }
+  DenseMap<const ChainT *, std::unordered_set<const ChainT *>> ReachableMap;
+  for (const auto &[Caller, Callees] : CallerMap) {
+    std::stack<const ChainT *> Stack;
+    Stack.push(Caller);
+    while (!Stack.empty()) {
+      const ChainT *Current = Stack.top();
+      Stack.pop();
+      for (const ChainT *Next : CallerMap[Current]) {
+        if (ReachableMap[Caller].insert(Next).second) {
+          Stack.push(Next);
+        }
+      }
+    }
+  }
+  DenseMap<const ChainT *, double> ChainWeight;
+  std::vector<const ChainT *> SortedChains;
+  for (ChainT &Chain : AllChains) {
+    if (!Chain.Nodes.empty()) {
+      SortedChains.push_back(&Chain);
+      double ExecutionCount = 0;
+      for (NodeT *Node : Chain.Nodes) {
+        ExecutionCount += static_cast<double>(Node->ExecutionCount);
+      }
+      ChainWeight[&Chain] = ExecutionCount;
+    }
+  }  
+  std::sort(SortedChains.begin(), SortedChains.end(),
+  [&](const ChainT *L, const ChainT *R) {
+      // 入口放在最前面
+      if (L->isEntry() != R->isEntry())
+          return L->isEntry();
+
+      // 确保 ReachableMap 访问合法
+      bool L_to_R = ReachableMap.count(L) && ReachableMap[L].count(R);
+      bool R_to_L = ReachableMap.count(R) && ReachableMap[R].count(L);
+
+      // 严格确保弱序性，防止 std::sort 递归爆炸
+      if (L_to_R && !R_to_L) return true;
+      if (R_to_L && !L_to_R) return false;
+      if (ChainWeight[L] != ChainWeight[R])
+        return (ChainWeight[L] > ChainWeight[R]);
+      if (L->Id != R->Id)
+        return (L->Id < R->Id);
+      return true;
+  });
+  // Collect the nodes in the order specified by their chains.
+  std::vector<uint64_t> Order;
+  Order.reserve(NumNodes);
+  for (const ChainT *Chain : SortedChains)
+    for (NodeT *Node : Chain->Nodes)
+      Order.push_back(Node->Index);
+  return Order;
+}
 
 private:
   /// Config for the algorithm.
@@ -1418,7 +3664,19 @@ codelayout::computeExtTspLayout(ArrayRef<uint64_t> NodeSizes,
   // Apply the reordering algorithm.
   ExtTSPImpl Alg(NodeSizes, NodeCounts, EdgeCounts);
   std::vector<uint64_t> Result = Alg.run();
-
+  /*
+  if (Result.front() != 0)
+  {
+    std::cout << " Original entry point is not preserved " << std::endl;
+    std::cout << "Result.size():"<<Result.size()<<",NodeSizes.size():"<<NodeSizes.size()<< std::endl;
+    std::cout << " Incorrect size of layout" << std::endl;
+  }
+  if (Result.size() != NodeSizes.size())
+  {
+    std::cout << "Result.size():"<<Result.size()<<",NodeSizes.size():"<<NodeSizes.size()<< std::endl;
+    std::cout << " Incorrect size of layout" << std::endl;
+  }
+  */
   // Verify correctness of the output.
   assert(Result.front() == 0 && "Original entry point is not preserved");
   assert(Result.size() == NodeSizes.size() && "Incorrect size of layout");
@@ -1463,7 +3721,10 @@ std::vector<uint64_t> codelayout::computeCacheDirectedLayout(
 
   // Apply the reordering algorithm.
   CDSortImpl Alg(Config, FuncSizes, FuncCounts, CallCounts, CallOffsets);
+  //std::cout << "Before enter computeCacheDirectedLayout" << std::endl;
   std::vector<uint64_t> Result = Alg.run();
+  //std::cout << "Result.size():"<<Result.size() << std::endl;
+  //std::cout << "FuncSizes.size():"<<FuncSizes.size() << std::endl;
   assert(Result.size() == FuncSizes.size() && "Incorrect size of layout");
   return Result;
 }

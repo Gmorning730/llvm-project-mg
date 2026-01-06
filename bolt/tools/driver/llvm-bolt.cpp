@@ -175,9 +175,10 @@ void boltMode(int argc, char **argv) {
 
 int main(int argc, char **argv) {
   // Print a stack trace if we signal out.
+  //堆栈跟踪和程序信息
   sys::PrintStackTraceOnErrorSignal(argv[0]);
   PrettyStackTraceProgram X(argc, argv);
-
+  //退出时清理 LLVM 内部资源
   llvm_shutdown_obj Y; // Call llvm_shutdown() on exit.
 
   std::string ToolPath = llvm::sys::fs::getMainExecutable(argv[0], nullptr);
@@ -187,14 +188,14 @@ int main(int argc, char **argv) {
   LLVMInitialize##target##TargetInfo();                                        \
   LLVMInitialize##target##TargetMC();                                          \
   LLVMInitialize##target##AsmParser();                                         \
-  LLVMInitialize##target##Disassembler();                                      \
+  LLVMInitialize##target##Disassembler();                                      \   
   LLVMInitialize##target##Target();                                            \
   LLVMInitialize##target##AsmPrinter();
 
 #include "bolt/Core/TargetConfig.def"
 
   ToolName = argv[0];
-
+  //模式选择
   if (llvm::sys::path::filename(ToolName).starts_with("perf2bolt"))
     perf2boltMode(argc, argv);
   else if (llvm::sys::path::filename(ToolName).starts_with("llvm-boltdiff"))
@@ -263,7 +264,7 @@ int main(int argc, char **argv) {
         errs() << ToolName << ": missing required -perfdata option.\n";
         exit(1);
       }
-
+      // 核心步骤：运行优化流程
       if (Error E = RI.run())
         report_error(opts::InputFilename, std::move(E));
     } else if (auto *O = dyn_cast<MachOObjectFile>(&Binary)) {

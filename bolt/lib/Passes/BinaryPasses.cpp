@@ -474,7 +474,7 @@ Error ReorderBasicBlocks::runOnFunctions(BinaryContext &BC) {
     }
   }
   return Error::success();
-}
+} 
 
 bool ReorderBasicBlocks::modifyFunctionLayout(BinaryFunction &BF,
                                               LayoutType Type,

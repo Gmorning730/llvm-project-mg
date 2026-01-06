@@ -509,7 +509,7 @@ void ExtTSPReorderAlgorithm::reorderBasicBlocks(BinaryFunction &BF,
   // Do not change layout of functions w/o profile information
   if (!BF.hasValidProfile() || BF.getLayout().block_size() <= 2) {
     for (BinaryBasicBlock *BB : BF.getLayout().blocks())
-      Order.push_back(BB);
+      Order.push_back(BB);//按照原来的顺序返回
     return;
   }
 
