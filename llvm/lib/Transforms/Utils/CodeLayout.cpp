@@ -115,6 +115,17 @@ static cl::opt<double> MaxMergeDensityRatio(
     "ext-tsp-max-merge-density-ratio", cl::ReallyHidden, cl::init(100),
     cl::desc("The maximum ratio between densities of two chains for merging"));
 
+<<<<<<< Updated upstream
+=======
+static cl::opt<double> ExtTSPCallRelationWeight(
+    "ext-tsp-call-weight", cl::ReallyHidden, cl::init(1.0),
+    cl::desc("Weight for call relationship in ExtTSP scoring"));
+
+static cl::opt<unsigned> ExtTSPMaxChainBytes(
+    "ext-tsp-max-chain-bytes", cl::ReallyHidden, cl::init(4096),
+    cl::desc("Maximum size (in bytes) of a chain to create"));
+
+>>>>>>> Stashed changes
 // Algorithm-specific options for CDSort.
 static cl::opt<unsigned> CacheEntries("cdsort-cache-entries", cl::ReallyHidden,
                                       cl::desc("The size of the cache"));
@@ -746,6 +757,27 @@ private:
     };
 
     while (HotChains.size() > 1) {
+    for (ChainT *ChainPred : HotChains) {
+      for (const auto &[ChainSucc, Edge] : ChainPred->Edges) {
+        // 检查合并后的预估大小
+        uint64_t EstimatedNewSize = ChainPred->Size + ChainSucc->Size;
+        
+        // 预估跳转指令可能增加的大小
+        // 假设每个跳转平均增加2字节（短跳转变长跳转）
+        uint64_t JumpSizeIncrease = Edge->jumps().size() * 2;
+        
+        // 如果合并后可能超过阈值，跳过
+        if (EstimatedNewSize + JumpSizeIncrease > 4096) {  // 4KB阈值 
+          LLVM_DEBUG({
+            dbgs() << "跳过可能过大的合并: " << ChainPred->Id 
+                   << " + " << ChainSucc->Id 
+                   << " (预估大小=" << EstimatedNewSize + JumpSizeIncrease 
+                   << ")\n";
+          });
+          continue;
+        }   
+      }   
+    }
       ChainT *BestChainPred = nullptr;
       ChainT *BestChainSucc = nullptr;
       MergeGainT BestGain;
