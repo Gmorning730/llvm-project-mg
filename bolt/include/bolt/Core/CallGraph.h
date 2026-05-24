@@ -63,6 +63,7 @@ public:
     double weight() const { return Weight; }
     double avgCallOffset() const { return AvgCallOffset; }
     double normalizedWeight() const { return NormalizedWeight; }
+    double offsetVariance() const { return OffsetVariance; }
 
   private:
     friend class CallGraph;
@@ -71,6 +72,9 @@ public:
     mutable double Weight{0};
     mutable double NormalizedWeight{0};
     mutable double AvgCallOffset{0};
+    mutable double OffsetSqSum{0};     // 新增：累加 Offset^2 * W
+    mutable double OffsetVariance{0};  // 新增：方差
+
   };
 
   using ArcsType = std::unordered_set<Arc, Arc::Hash>;

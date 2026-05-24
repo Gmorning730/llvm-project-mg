@@ -345,6 +345,7 @@ Error ReorderFunctions::runOnFunctions(BinaryContext &BC) {
     std::vector<uint64_t> FuncCounts;
     std::vector<codelayout::EdgeCount> CallCounts;
     std::vector<uint64_t> CallOffsets;
+    std::vector<double> CallVariances;     // 新增
     for (NodeId F = 0; F < Cg.numNodes(); ++F) {
       FuncSizes.push_back(Cg.size(F));
       FuncCounts.push_back(Cg.samples(F));
@@ -352,6 +353,7 @@ Error ReorderFunctions::runOnFunctions(BinaryContext &BC) {
         const Arc &Arc = *Cg.findArc(F, Succ);
         CallCounts.push_back({F, Succ, uint64_t(Arc.weight())});
         CallOffsets.push_back(uint64_t(Arc.avgCallOffset()));
+        CallVariances.push_back(Arc.offsetVariance());   // 新增
       }
     }
 

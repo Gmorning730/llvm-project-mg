@@ -69,6 +69,7 @@ int64_t CallGraph::Arc::Hash::operator()(const Arc &Arc) const {
 #endif
 }
 
+// 添加函数节点，记录其大小和总采样数，返回一个内部ID
 CallGraph::NodeId CallGraph::addNode(uint32_t Size, uint64_t Samples) {
   NodeId Id = Nodes.size();
   Nodes.emplace_back(Size, Samples);
@@ -83,9 +84,11 @@ const CallGraph::Arc &CallGraph::incArcWeight(NodeId Src, NodeId Dst, double W,
   if (!Res.second) {
     Res.first->Weight += W;
     Res.first->AvgCallOffset += Offset * W;
+    Res.first->OffsetSqSum += Offset * Offset * W; // 新增OffsetSqSum统计
     return *Res.first;
   }
   Res.first->AvgCallOffset = Offset * W;
+  Res.first->OffsetSqSum = Offset * Offset * W;      // 新增
   Nodes[Src].Succs.push_back(Dst);
   Nodes[Dst].Preds.push_back(Src);
   return *Res.first;
@@ -97,12 +100,21 @@ void CallGraph::normalizeArcWeights() {
     for (NodeId Caller : Func.predecessors()) {
       ArcIterator Arc = findArc(Caller, FuncId);
       Arc->NormalizedWeight = Arc->weight() / Func.samples();
-      if (Arc->weight() > 0)
+      if (Arc->weight() > 0) {
         Arc->AvgCallOffset /= Arc->weight();
+        Arc->OffsetSqSum /= Arc->weight();   // 归一化平方和
+        double avg = Arc->AvgCallOffset;
+        Arc->OffsetVariance = Arc->OffsetSqSum - avg * avg; // 方差
+      }
       assert(Arc->AvgCallOffset <= size(Caller) &&
              "Avg call offset exceeds function size");
     }
   }
+  for (auto &Arc : arcs()) {
+  if (Arc.weight() > 0 && Arc.offsetVariance() > 0) {
+    errs() << "Arc " << Arc.src() << " -> " << Arc.dst() << " var=" << Arc.offsetVariance() << "\n";
+  }
+}
 }
 
 void CallGraph::adjustArcWeights() {

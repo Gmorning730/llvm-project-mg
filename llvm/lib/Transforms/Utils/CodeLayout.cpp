@@ -276,6 +276,7 @@ struct JumpT {
   bool IsConditional{false};
   // The offset of the jump from the source node.
   uint64_t Offset{0};
+  double Variance{0.0};  // 新增：偏移量方差
 };
 
 /// A chain (ordered sequence) of nodes in the graph.
@@ -1036,11 +1037,12 @@ private:
 /// ordering functions represented by a call graph.
 class CDSortImpl {
 public:
+  
   CDSortImpl(const CDSortConfig &Config, ArrayRef<uint64_t> NodeSizes,
              ArrayRef<uint64_t> NodeCounts, ArrayRef<EdgeCount> EdgeCounts,
-             ArrayRef<uint64_t> EdgeOffsets)
-      : Config(Config), NumNodes(NodeSizes.size()) {
-    initialize(NodeSizes, NodeCounts, EdgeCounts, EdgeOffsets);
+             ArrayRef<uint64_t> EdgeOffsets, ArrayRef<double> EdgeVariances = {}) // 新增参数
+      : Config(Config), NumNodes(NodeSizes.size()), EdgeVariances(EdgeVariances) {
+    initialize(NodeSizes, NodeCounts, EdgeCounts, EdgeOffsets); //存储方差
   }
 
   /// Run the algorithm and return an ordered set of function clusters.
@@ -1086,6 +1088,12 @@ private:
         NodeT &SuccNode = AllNodes[Succ];
         AllJumps.emplace_back(&PredNode, &SuccNode, Count);
         AllJumps.back().Offset = EdgeOffsets[I];
+        // ---- 新增：设置方差 ----
+        if (I < EdgeVariances.size())
+          AllJumps.back().Variance = EdgeVariances[I];
+        else
+          AllJumps.back().Variance = 0.0;
+        // ---- 新增结束 ----
         SuccNode.InJumps.push_back(&AllJumps.back());
         PredNode.OutJumps.push_back(&AllJumps.back());
         // Adjust execution counts.
@@ -1292,30 +1300,49 @@ private:
   }
 
   /// Compute the distance locality for a jump / call.
-  double distScore(uint64_t SrcAddr, uint64_t DstAddr, uint64_t Count) const {
+  // double distScore(uint64_t SrcAddr, uint64_t DstAddr, uint64_t Count) const {
+  //   uint64_t Dist = SrcAddr <= DstAddr ? DstAddr - SrcAddr : SrcAddr - DstAddr;
+  //   double D = Dist == 0 ? 0.1 : static_cast<double>(Dist);
+  //   return static_cast<double>(Count) * std::pow(D, -Config.DistancePower);
+  // }
+
+  double distScore(uint64_t SrcAddr, uint64_t DstAddr, uint64_t Count,
+                 double Power) const {
     uint64_t Dist = SrcAddr <= DstAddr ? DstAddr - SrcAddr : SrcAddr - DstAddr;
     double D = Dist == 0 ? 0.1 : static_cast<double>(Dist);
-    return static_cast<double>(Count) * std::pow(D, -Config.DistancePower);
-  }
+    return static_cast<double>(Count) * std::pow(D, -Power);
+}
 
   /// Compute the change of the distance locality after merging the chains.
   double distBasedLocalityGain(const MergedNodesT &Nodes,
-                               const MergedJumpsT &Jumps) const {
-    uint64_t CurAddr = 0;
-    Nodes.forEach([&](const NodeT *Node) {
-      Node->EstimatedAddr = CurAddr;
-      CurAddr += Node->Size;
-    });
+                              const MergedJumpsT &Jumps) const {
+      uint64_t CurAddr = 0;
+      Nodes.forEach([&](const NodeT *Node) {
+          Node->EstimatedAddr = CurAddr;
+          CurAddr += Node->Size;
+      });
 
-    double CurScore = 0;
-    double NewScore = 0;
-    Jumps.forEach([&](const JumpT *Jump) {
-      uint64_t SrcAddr = Jump->Source->EstimatedAddr + Jump->Offset;
-      uint64_t DstAddr = Jump->Target->EstimatedAddr;
-      NewScore += distScore(SrcAddr, DstAddr, Jump->ExecutionCount);
-      CurScore += distScore(0, TotalSize, Jump->ExecutionCount);
-    });
-    return NewScore - CurScore;
+      double CurScore = 0;
+      double NewScore = 0;
+
+      const double BasePower = Config.DistancePower;
+      const double VarianceScale = Config.VarianceScale;   // 可调系数，后续可加入 Config
+
+      Jumps.forEach([&](const JumpT *Jump) {
+          // 计算自适应 α，方差越大 α 越小
+          double alpha = 1.0 / (1.0 + VarianceScale * Jump->Variance);
+          double AdjustedPower = BasePower * alpha;
+
+          uint64_t SrcAddr = Jump->Source->EstimatedAddr + Jump->Offset;
+          uint64_t DstAddr = Jump->Target->EstimatedAddr;
+
+          // NewScore 使用自适应功率
+          NewScore += distScore(SrcAddr, DstAddr, Jump->ExecutionCount, AdjustedPower);
+          // CurScore 保持原始功率，代表合并前的距离惩罚
+          CurScore += distScore(0, TotalSize, Jump->ExecutionCount, BasePower);
+      });
+
+      return NewScore - CurScore;
   }
 
   /// Merge chain From into chain Into, update the list of active chains,
@@ -1377,6 +1404,8 @@ private:
   /// Config for the algorithm.
   const CDSortConfig Config;
 
+  std::vector<double> EdgeVariances;  // 新增成员
+  
   /// The number of nodes in the graph.
   const size_t NumNodes;
 
@@ -1457,12 +1486,24 @@ double codelayout::calcExtTspScore(ArrayRef<uint64_t> NodeSizes,
 std::vector<uint64_t> codelayout::computeCacheDirectedLayout(
     const CDSortConfig &Config, ArrayRef<uint64_t> FuncSizes,
     ArrayRef<uint64_t> FuncCounts, ArrayRef<EdgeCount> CallCounts,
-    ArrayRef<uint64_t> CallOffsets) {
+    ArrayRef<uint64_t> CallOffsets){  
   // Verify correctness of the input data.
   assert(FuncCounts.size() == FuncSizes.size() && "Incorrect input");
-
   // Apply the reordering algorithm.
   CDSortImpl Alg(Config, FuncSizes, FuncCounts, CallCounts, CallOffsets);
+  std::vector<uint64_t> Result = Alg.run();
+  assert(Result.size() == FuncSizes.size() && "Incorrect size of layout");
+  return Result;
+}
+
+std::vector<uint64_t> codelayout::computeCacheDirectedLayout(
+    const CDSortConfig &Config, ArrayRef<uint64_t> FuncSizes,
+    ArrayRef<uint64_t> FuncCounts, ArrayRef<EdgeCount> CallCounts,
+    ArrayRef<uint64_t> CallOffsets, ArrayRef<double> CallVariances){  // 新增方差数组) 
+  // Verify correctness of the input data.
+  assert(FuncCounts.size() == FuncSizes.size() && "Incorrect input");
+  // Apply the reordering algorithm.
+  CDSortImpl Alg(Config, FuncSizes, FuncCounts, CallCounts, CallOffsets, CallVariances);
   std::vector<uint64_t> Result = Alg.run();
   assert(Result.size() == FuncSizes.size() && "Incorrect size of layout");
   return Result;
@@ -1486,3 +1527,5 @@ std::vector<uint64_t> codelayout::computeCacheDirectedLayout(
   return computeCacheDirectedLayout(Config, FuncSizes, FuncCounts, CallCounts,
                                     CallOffsets);
 }
+
+

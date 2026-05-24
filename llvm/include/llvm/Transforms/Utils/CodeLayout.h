@@ -70,6 +70,7 @@ struct CDSortConfig {
   double DistancePower = 0.25;
   /// The scale factor for the frequency-based locality.
   double FrequencyScale = 0.25;
+  double VarianceScale = 0.01;   // 方差敏感度
 };
 
 /// Apply a Cache-Directed Sort for functions represented by a call graph.
@@ -90,6 +91,13 @@ LLVM_ABI std::vector<uint64_t> computeCacheDirectedLayout(
     const CDSortConfig &Config, ArrayRef<uint64_t> FuncSizes,
     ArrayRef<uint64_t> FuncCounts, ArrayRef<EdgeCount> CallCounts,
     ArrayRef<uint64_t> CallOffsets);
+
+/// Apply a Cache-Directed Sort with a custom config.
+LLVM_ABI std::vector<uint64_t> computeCacheDirectedLayout(
+    const CDSortConfig &Config, ArrayRef<uint64_t> FuncSizes,
+    ArrayRef<uint64_t> FuncCounts, ArrayRef<EdgeCount> CallCounts,
+    ArrayRef<uint64_t> CallOffsets,ArrayRef<double> CallVariances);
+
 
 } // namespace llvm::codelayout
 
